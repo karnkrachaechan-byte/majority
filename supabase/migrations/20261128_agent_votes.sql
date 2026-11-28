@@ -28,4 +28,7 @@ create index if not exists agent_votes_ip_time_idx on public.agent_votes (ip_add
 alter table public.agent_votes enable row level security;
 revoke all on public.agent_votes from anon, authenticated;
 
+-- This project does not grant new tables to the server role automatically
+grant all on public.agent_votes to service_role;
+
 commit;
