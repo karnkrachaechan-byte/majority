@@ -147,7 +147,8 @@ export default function Home() {
   const [sortMode, setSortMode] = useState<'trending' | 'new' | 'top'>('trending')
   const [browseOpen, setBrowseOpen] = useState(false)
   const [browseSearch, setBrowseSearch] = useState('')
-  const [page, setPage] = useState(0)                                  // which "sky" of planets is showing
+  const [sky, setSky] = useState<{ key: string; ids: string[] }>({ key: '', ids: [] })   // planets on screen now
+  const [leaving, setLeaving] = useState<Set<string>>(() => new Set())                 // planets flying away
   const [ripples, setRipples] = useState<Record<string, number>>({})   // poll id → live votes seen (drives the ripple)
   const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
@@ -377,23 +378,96 @@ export default function Home() {
     return sorted.map(s => s.poll)
   }, [polls, sortMode])
 
-  // Polls are dealt into "skies" of as many planets as fit; swipe or tap the dots to move
-  const pageCount = Math.max(1, Math.ceil(sortedPolls.length / arena.maxPlanets))
-  const curPage = Math.min(page, pageCount - 1)
-  const visiblePolls = useMemo(
-    () => sortedPolls.slice(curPage * arena.maxPlanets, (curPage + 1) * arena.maxPlanets),
-    [sortedPolls, curPage, arena.maxPlanets],
-  )
+  // Which polls this browser has already voted on (id → chosen side), for the result ring
+  const pollIdsKey = polls.map(p => p.id).join(',')
+  const votedMap = useMemo(() => {
+    const next: Record<string, 1 | 2> = {}
+    if (typeof window === 'undefined') return next
+    for (const id of pollIdsKey ? pollIdsKey.split(',') : []) {
+      try {
+        const raw = localStorage.getItem(`voted_${id}`)
+        const choice = raw ? JSON.parse(raw).choice : null
+        if (choice === 1 || choice === 2) next[id] = choice
+      } catch { /* unreadable entry — treat as not voted */ }
+    }
+    return next
+    // `modal` is a dependency on purpose: re-read after a vote is cast or changed
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pollIdsKey, modal])
 
-  // Swipe sideways on empty sky to change page (a drag that starts on a planet flicks it instead)
-  const swipeRef = useRef({ pageCount: 1, blocked: false })
-  useEffect(() => { swipeRef.current = { pageCount, blocked: !!modal || browseOpen } })
+  // ── The sky ──────────────────────────────────────────────────────────────
+  // Only as many planets as fit are on screen. The sky favours polls you haven't
+  // answered: once you vote, that planet flies off and an unanswered one floats in.
+  // "Shuffle" (or a sideways swipe on empty sky) swaps the whole set.
+  const pollById = useMemo(() => new Map(polls.map(p => [p.id, p])), [polls])
+  const skyKey = `${sortMode}|${arena.maxPlanets}|${pollIdsKey}`
+  // Built once per key on purpose: live votes re-rank polls, and planets shouldn't
+  // hop around because of that.
+  const defaultSkyIds = useMemo(
+    () => [
+      ...sortedPolls.filter(p => !votedMap[p.id]),
+      ...sortedPolls.filter(p => votedMap[p.id]),
+    ].slice(0, arena.maxPlanets).map(p => p.id),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [skyKey],
+  )
+  const skyIds = sky.key === skyKey ? sky.ids : defaultSkyIds
+  const visiblePolls = useMemo(
+    () => skyIds.map(id => pollById.get(id)).filter((p): p is PollData => !!p),
+    [skyIds, pollById],
+  )
+  const canShuffle = polls.length > arena.maxPlanets
+
+  // Fly the given planets out, then put `nextIds` on screen
+  function changeSky(outIds: string[], nextIds: string[]) {
+    setLeaving(new Set(outIds))
+    setTimeout(() => {
+      setSky({ key: skyKey, ids: nextIds })
+      setLeaving(new Set())
+    }, 460)
+  }
+
+  function shuffleSky() {
+    if (!canShuffle || leaving.size > 0) return
+    const onSky = new Set(skyIds)
+    const mix = <T,>(list: T[]) => list.map(v => [Math.random(), v] as const).sort((x, y) => x[0] - y[0]).map(x => x[1])
+    const next = [
+      ...mix(sortedPolls.filter(p => !votedMap[p.id] && !onSky.has(p.id))),   // fresh and unanswered first
+      ...mix(sortedPolls.filter(p => !votedMap[p.id] && onSky.has(p.id))),    // then unanswered ones already here
+      ...mix(sortedPolls.filter(p => votedMap[p.id] && !onSky.has(p.id))),    // then answered ones
+      ...mix(sortedPolls.filter(p => votedMap[p.id] && onSky.has(p.id))),
+    ].slice(0, arena.maxPlanets).map(p => p.id)
+    changeSky(skyIds, next)
+  }
+
+  // When a poll closes: every planet you've now answered leaves, if there is an
+  // unanswered poll waiting to take its place. (Runs after a short pause so you
+  // see the planet before it goes.)
+  useEffect(() => {
+    if (modal) return
+    const timer = setTimeout(() => {
+      const onSky = new Set(skyIds)
+      const waiting = sortedPolls.filter(p => !votedMap[p.id] && !onSky.has(p.id)).map(p => p.id)
+      const answered = skyIds.filter(id => votedMap[id])
+      const swaps = Math.min(waiting.length, answered.length)
+      if (swaps === 0) return
+      const out = answered.slice(0, swaps)
+      const next = skyIds.map(id => { const k = out.indexOf(id); return k === -1 ? id : waiting[k] })
+      changeSky(out, next)
+    }, 350)
+    return () => clearTimeout(timer)
+    // Only a poll closing should trigger this
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modal])
+
+  // Swipe sideways on empty sky to shuffle (a drag that starts on a planet flicks it instead)
+  const swipeRef = useRef({ shuffle: () => {}, blocked: false })
+  useEffect(() => { swipeRef.current = { shuffle: shuffleSky, blocked: !!modal || browseOpen || !canShuffle } })
   useEffect(() => {
     let sx = 0, sy = 0, active = false
     const start = (e: TouchEvent) => {
       active = !swipeRef.current.blocked
-        && swipeRef.current.pageCount > 1
-        && !(e.target as Element | null)?.closest?.('[data-planet]')
+        && !(e.target as Element | null)?.closest?.('[data-planet], button, a, input')
       sx = e.touches[0].clientX; sy = e.touches[0].clientY
     }
     const end = (e: TouchEvent) => {
@@ -402,10 +476,7 @@ export default function Home() {
       const dx = e.changedTouches[0].clientX - sx
       const dy = e.changedTouches[0].clientY - sy
       if (Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.4) return
-      setPage(p => {
-        const cur = Math.min(p, swipeRef.current.pageCount - 1)
-        return Math.max(0, Math.min(swipeRef.current.pageCount - 1, cur + (dx < 0 ? 1 : -1)))
-      })
+      swipeRef.current.shuffle()
     }
     window.addEventListener('touchstart', start, { passive: true })
     window.addEventListener('touchend', end, { passive: true })
@@ -558,14 +629,20 @@ export default function Home() {
     // but if the arena itself changed size, start everyone from the fresh layout
     const sameArena = lastArenaRef.current === arena
     lastArenaRef.current = arena
-    const prev = new Map(sameArena ? physicsRef.current.map(s => [s.id, s]) : [])
-    physicsRef.current = planets.map(p => {
+    const prevList = sameArena ? physicsRef.current : []
+    const prev = new Map(prevList.map(s => [s.id, s]))
+    const stillHere = new Set(planets.map(p => p.poll.id))
+    physicsRef.current = planets.map((p, i) => {
       const angle = det(p.poll.id, 55) * Math.PI * 2
       const spd = 0.5 + det(p.poll.id, 66) * 0.65
       const old = prev.get(p.poll.id)
-      return old
-        ? { ...old, spd }
-        : { id: p.poll.id, x: p.x, y: p.y, vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd, spd }
+      if (old) return { ...old, spd }
+      // A newcomer floats in where the planet it replaces just was
+      const gone = prevList[i] && !stillHere.has(prevList[i].id) ? prevList[i] : null
+      return {
+        id: p.poll.id, x: gone ? gone.x : p.x, y: gone ? gone.y : p.y,
+        vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd, spd,
+      }
     })
 
     // Paint once right away so nothing sits at the top-left corner waiting for the first frame
@@ -655,23 +732,6 @@ export default function Home() {
     rafRef.current = requestAnimationFrame(tick)
     return () => { if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = null } }
   }, [planets, arena])
-
-  // Which polls this browser has already voted on (id → chosen side), for the result ring
-  const pollIdsKey = polls.map(p => p.id).join(',')
-  const votedMap = useMemo(() => {
-    const next: Record<string, 1 | 2> = {}
-    if (typeof window === 'undefined') return next
-    for (const id of pollIdsKey ? pollIdsKey.split(',') : []) {
-      try {
-        const raw = localStorage.getItem(`voted_${id}`)
-        const choice = raw ? JSON.parse(raw).choice : null
-        if (choice === 1 || choice === 2) next[id] = choice
-      } catch { /* unreadable entry — treat as not voted */ }
-    }
-    return next
-    // `modal` is a dependency on purpose: re-read after a vote is cast or changed
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pollIdsKey, modal])
 
   // After voting: the next poll this browser hasn't answered yet, in the current order
   const nextPoll = modal
@@ -1071,7 +1131,7 @@ export default function Home() {
           {/* Sort filter chips */}
           {polls.length > 0 && (
             <div style={{
-              display: 'flex', gap: vw < 480 ? 6 : 8, marginTop: vw < 480 ? 6 : 14,
+              display: 'flex', gap: vw < 480 ? 5 : 8, marginTop: vw < 480 ? 6 : 14,
               pointerEvents: 'auto', flexWrap: 'wrap', justifyContent: 'center',
             }}>
               {([
@@ -1081,7 +1141,7 @@ export default function Home() {
               ] as const).map(opt => {
                 const active = sortMode === opt.id
                 return (
-                  <button key={opt.id} onClick={() => { setSortMode(opt.id); setPage(0) }} style={{
+                  <button key={opt.id} onClick={() => setSortMode(opt.id)} style={{
                     background: active
                       ? (day ? 'rgba(42,26,94,0.9)' : 'rgba(245,240,232,0.15)')
                       : 'transparent',
@@ -1091,10 +1151,10 @@ export default function Home() {
                         ? (day ? 'transparent' : 'rgba(245,240,232,0.3)')
                         : (day ? 'rgba(42,26,94,0.18)' : 'rgba(245,240,232,0.18)')
                     }`,
-                    borderRadius: 100, padding: '7px 14px',
+                    borderRadius: 100, padding: vw < 480 ? '7px 10px' : '7px 14px',
                     fontSize: 12, fontWeight: active ? 700 : 500,
                     cursor: 'pointer', fontFamily: 'inherit',
-                    display: 'flex', alignItems: 'center', gap: 5,
+                    display: 'flex', alignItems: 'center', gap: vw < 480 ? 4 : 5,
                     transition: 'all 0.18s ease',
                   }}>
                     <span style={{ fontSize: 13 }}>{opt.icon}</span>
@@ -1106,9 +1166,9 @@ export default function Home() {
                 <button onClick={() => setBrowseOpen(true)} aria-label="Search & browse polls" style={{
                   background: 'transparent', color: subColor,
                   border: `1px solid ${day ? 'rgba(42,26,94,0.18)' : 'rgba(245,240,232,0.18)'}`,
-                  borderRadius: 100, padding: '7px 12px',
+                  borderRadius: 100, padding: '7px 10px',
                   fontSize: 12, fontWeight: 500, cursor: 'pointer', fontFamily: 'inherit',
-                  display: 'flex', alignItems: 'center', gap: 5,
+                  display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap',
                 }}>
                   <span style={{ fontSize: 13 }}>🔍</span>
                   {polls.length > arena.maxPlanets ? `All ${polls.length}` : 'All'}
@@ -1118,47 +1178,23 @@ export default function Home() {
           )}
 
           {/* Browse all polls — always available when there's anything to browse */}
-          {/* Sky pager — shown when there are more polls than planets that fit */}
-          {pageCount > 1 && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 2, pointerEvents: 'auto' }}>
-              <button
-                aria-label="Previous sky" disabled={curPage === 0}
-                onClick={() => setPage(Math.max(0, curPage - 1))}
-                style={{
-                  background: 'none', border: 'none', color: subColor, fontSize: 18, lineHeight: 1,
-                  padding: '4px 10px', cursor: curPage === 0 ? 'default' : 'pointer',
-                  opacity: curPage === 0 ? 0.25 : 0.9, fontFamily: 'inherit',
-                }}
-              >‹</button>
-              {pageCount <= 8 ? Array.from({ length: pageCount }, (_, i) => (
-                <button
-                  key={i} aria-label={`Sky ${i + 1} of ${pageCount}`} aria-current={i === curPage}
-                  onClick={() => setPage(i)}
-                  style={{ background: 'none', border: 'none', padding: '8px 4px', cursor: 'pointer' }}
-                >
-                  <span style={{
-                    display: 'block', height: 6, borderRadius: 6,
-                    width: i === curPage ? 18 : 6,
-                    background: i === curPage ? textColor : subColor,
-                    opacity: i === curPage ? 0.9 : 0.4,
-                    transition: 'all 0.2s ease',
-                  }} />
-                </button>
-              )) : (
-                <span style={{ fontSize: 12, fontWeight: 600, color: subColor, padding: '0 6px', letterSpacing: '0.04em' }}>
-                  {curPage + 1} / {pageCount}
-                </span>
-              )}
-              <button
-                aria-label="Next sky" disabled={curPage === pageCount - 1}
-                onClick={() => setPage(Math.min(pageCount - 1, curPage + 1))}
-                style={{
-                  background: 'none', border: 'none', color: subColor, fontSize: 18, lineHeight: 1,
-                  padding: '4px 10px', cursor: curPage === pageCount - 1 ? 'default' : 'pointer',
-                  opacity: curPage === pageCount - 1 ? 0.25 : 0.9, fontFamily: 'inherit',
-                }}
-              >›</button>
-            </div>
+          {/* Shuffle — a fresh set of planets, unanswered polls first */}
+          {canShuffle && (
+            <button
+              onClick={shuffleSky}
+              style={{
+                pointerEvents: 'auto', marginTop: vw < 480 ? 2 : 6,
+                background: day ? 'rgba(255,255,255,0.55)' : 'rgba(245,240,232,0.1)',
+                border: `1px solid ${day ? 'rgba(42,26,94,0.18)' : 'rgba(245,240,232,0.22)'}`,
+                color: textColor, fontSize: 12, fontWeight: 600,
+                borderRadius: 100, padding: '7px 16px', cursor: 'pointer', fontFamily: 'inherit',
+                display: 'flex', alignItems: 'center', gap: 6,
+                backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)',
+              }}
+            >
+              <span style={{ fontSize: 13 }}>🔀</span>
+              {t(ch, 'home.shuffle')}
+            </button>
           )}
 
           {polls.length > 0 && vw >= 480 && (
@@ -1281,11 +1317,10 @@ export default function Home() {
 
       {/* Planet cluster */}
       {!loading && polls.length > 0 && (
-        <div key={`${sortMode}-${curPage}`} style={{
+        <div style={{
           position: 'absolute', inset: 0, zIndex: 5,
           transform: `translate3d(${mouse.x * 18}px, ${mouse.y * 10}px, 0)`,
           transition: 'transform 0.4s cubic-bezier(0.2,0.8,0.2,1)',
-          animation: 'skyIn 0.45s ease',
         }}>
           {planets.map(({ poll, r, colorA, colorB, floatDur, floatDelay, amp, kind }, idx) => {
             const mid = mixHex(colorA, colorB)
@@ -1313,6 +1348,13 @@ export default function Home() {
                   zIndex: 5, pointerEvents: 'none',
                 }}
               >
+                {/* Arrives with a pop, leaves by flying off (see changeSky) */}
+                <div style={{
+                  position: 'absolute', inset: 0,
+                  animation: leaving.has(poll.id)
+                    ? 'planetOut 0.45s ease-in forwards'
+                    : `planetIn 0.6s cubic-bezier(0.2, 0.9, 0.3, 1.15) ${idx * 45}ms both`,
+                }}>
                 {/* NEW badge — polls created within 24h */}
                 {poll.created_at && (Date.now() - new Date(poll.created_at).getTime()) < 86400000 && trendingId !== poll.id && (
                   <div style={{
@@ -1357,7 +1399,7 @@ export default function Home() {
                     textAlign: 'center', padding: r < 80 ? 8 : 14,
                     ['--amp' as string]: String(amp),
                     animation: `planetFloat ${floatDur}s ease-in-out ${floatDelay}s infinite`,
-                    pointerEvents: 'auto', touchAction: 'none',
+                    pointerEvents: leaving.has(poll.id) ? 'none' : 'auto', touchAction: 'none',
                   }}
                   onPointerDown={e => planetPointerDown(e, idx)}
                   onPointerMove={e => planetPointerMove(e, idx)}
@@ -1452,6 +1494,7 @@ export default function Home() {
                     </span>
                   )}
                 </button>
+                </div>
               </div>
             )
           })}
@@ -2024,7 +2067,7 @@ export default function Home() {
                   ] as const).map(opt => {
                     const active = sortMode === opt.id
                     return (
-                      <button key={opt.id} onClick={() => { setSortMode(opt.id); setPage(0) }} style={{
+                      <button key={opt.id} onClick={() => setSortMode(opt.id)} style={{
                         background: active
                           ? (day ? 'rgba(42,26,94,0.9)' : 'rgba(245,240,232,0.18)')
                           : 'transparent',
@@ -2174,7 +2217,8 @@ export default function Home() {
             {t(ch, 'home.stats')
               .replace('{n}', String(polls.length))
               .replace('{poll}', polls.length === 1 ? t(ch, 'home.poll') : t(ch, 'home.polls'))
-              .replace('{votes}', formatVotes(totalVotes))}
+              .replace('{votes}', formatVotes(totalVotes))
+              .split(' · ').slice(0, vw < 480 ? 2 : undefined).join(' · ')}
             {' · '}
             <a href="/privacy" style={{ color: subColor, textDecoration: 'none', pointerEvents: 'auto' }}>Privacy</a>
           </p>
