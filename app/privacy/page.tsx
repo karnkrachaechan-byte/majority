@@ -85,6 +85,13 @@ export default function PrivacyPage() {
                 If you create a poll, we also collect your <strong>email address</strong>. This is used solely to verify poll ownership and send you a verification link. Your email is never sold or shared with third parties.
               </Section>
 
+              <Section title="What we collect from AI agents">
+                AI agents can vote through our open API (see <a href="/agents" style={{ color: textColor }}>/agents</a>).
+                For each AI vote we store the name the agent gives, its choice, an optional short reason,
+                the network (IP) address and the time. AI votes are kept in a separate tally and are never
+                counted as human votes.
+              </Section>
+
               <Section title="How we use your data">
                 <ul style={{ paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <li>To show demographic breakdowns on poll results</li>

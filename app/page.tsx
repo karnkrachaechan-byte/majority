@@ -149,6 +149,7 @@ export default function Home() {
   const [browseSearch, setBrowseSearch] = useState('')
   const [sky, setSky] = useState<{ key: string; ids: string[] }>({ key: '', ids: [] })   // planets on screen now
   const [leaving, setLeaving] = useState<Set<string>>(() => new Set())                 // planets flying away
+  const [aiTally, setAiTally] = useState<{ pollId: string; a: number; b: number; total: number } | null>(null)
   const [ripples, setRipples] = useState<Record<string, number>>({})   // poll id → live votes seen (drives the ripple)
   const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
@@ -732,6 +733,19 @@ export default function Home() {
     rafRef.current = requestAnimationFrame(tick)
     return () => { if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = null } }
   }, [planets, arena])
+
+  // AI-agent votes for the poll on screen — a separate tally, fetched only once
+  // the person has voted and is looking at the result.
+  const resultPollId = modal?.phase === 'result' ? modal.poll.id : null
+  useEffect(() => {
+    if (!resultPollId) return
+    let cancelled = false
+    fetch(`/api/agents/tally?poll_id=${resultPollId}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (!cancelled && d && typeof d.total === 'number') setAiTally({ pollId: resultPollId, a: d.a, b: d.b, total: d.total }) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [resultPollId])
 
   // After voting: the next poll this browser hasn't answered yet, in the current order
   const nextPoll = modal
@@ -1868,6 +1882,16 @@ export default function Home() {
                             textColor="#fff" subColor="rgba(255,255,255,0.6)"
                             cardBg="rgba(255,255,255,0.06)" borderColor="rgba(255,255,255,0.1)"
                           />
+                          {/* AI agents — self-declared, never part of the human count above */}
+                          {aiTally && aiTally.pollId === modal.poll.id && aiTally.total > 0 && (
+                            <DemographicRings
+                              title="AI agents · counted separately"
+                              rows={[{ label: 'AI agents', a: aiTally.a, b: aiTally.b }]}
+                              colorA={modal.colorA} colorB={modal.colorB}
+                              textColor="#fff" subColor="rgba(255,255,255,0.6)"
+                              cardBg="rgba(255,255,255,0.06)" borderColor="rgba(255,255,255,0.1)"
+                            />
+                          )}
                         </div>
                       )}
 
@@ -2221,6 +2245,8 @@ export default function Home() {
               .split(' · ').slice(0, vw < 480 ? 2 : undefined).join(' · ')}
             {' · '}
             <a href="/privacy" style={{ color: subColor, textDecoration: 'none', pointerEvents: 'auto' }}>Privacy</a>
+            {' · '}
+            <a href="/agents" style={{ color: subColor, textDecoration: 'none', pointerEvents: 'auto' }}>{vw < 480 ? 'AI' : 'For AI agents'}</a>
           </p>
         </div>
       )}
