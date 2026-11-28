@@ -534,6 +534,23 @@ export default function Home() {
     return () => { if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = null } }
   }, [planets, arena])
 
+  // Which polls this browser has already voted on (id → chosen side), for the result ring
+  const pollIdsKey = polls.map(p => p.id).join(',')
+  const votedMap = useMemo(() => {
+    const next: Record<string, 1 | 2> = {}
+    if (typeof window === 'undefined') return next
+    for (const id of pollIdsKey ? pollIdsKey.split(',') : []) {
+      try {
+        const raw = localStorage.getItem(`voted_${id}`)
+        const choice = raw ? JSON.parse(raw).choice : null
+        if (choice === 1 || choice === 2) next[id] = choice
+      } catch { /* unreadable entry — treat as not voted */ }
+    }
+    return next
+    // `modal` is a dependency on purpose: re-read after a vote is cast or changed
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pollIdsKey, modal])
+
   const totalVotes = polls.reduce((s, p) => s + p.voteCount, 0)
   const trendingId = useMemo(() => trendingPollId(polls), [polls])
   const ch = channel || 'global'
@@ -885,9 +902,10 @@ export default function Home() {
       {/* Hero text */}
       {!loading && (
         <div ref={heroRef} style={{
-          position: 'absolute', top: 'max(72px, 10%)', left: 0, right: 0,
+          position: 'absolute', top: vw < 480 ? 66 : 'max(72px, 10%)', left: 0, right: 0,
           display: 'flex', flexDirection: 'column', alignItems: 'center',
-          gap: 8, padding: '0 24px', pointerEvents: 'none', zIndex: 10,
+          gap: vw < 480 ? 6 : 8, padding: vw < 480 ? '0 16px' : '0 24px',
+          pointerEvents: 'none', zIndex: 10,
         }}>
           <div style={{
             display: 'flex', alignItems: 'center', gap: 10,
@@ -903,7 +921,7 @@ export default function Home() {
 
           <div style={{
             fontFamily: serif,
-            fontSize: 'clamp(34px, 6vw, 76px)',
+            fontSize: vw < 480 ? 'clamp(28px, 8.4vw, 34px)' : 'clamp(34px, 6vw, 76px)',
             fontWeight: 400, color: textColor,
             textAlign: 'center', lineHeight: 1.08,
             maxWidth: 700,
@@ -911,17 +929,20 @@ export default function Home() {
             {renderHeadline()}
           </div>
 
-          <p style={{
-            fontSize: 'clamp(13px, 1.6vw, 15px)', color: subColor,
-            textAlign: 'center', maxWidth: 400, lineHeight: 1.65, margin: 0,
-          }}>
-            {t(ch, 'home.subtext')}
-          </p>
+          {/* Subtext — dropped on phones so the planets get the room */}
+          {vw >= 480 && (
+            <p style={{
+              fontSize: 'clamp(13px, 1.6vw, 15px)', color: subColor,
+              textAlign: 'center', maxWidth: 400, lineHeight: 1.65, margin: 0,
+            }}>
+              {t(ch, 'home.subtext')}
+            </p>
+          )}
 
           {/* Sort filter chips */}
           {polls.length > 0 && (
             <div style={{
-              display: 'flex', gap: 8, marginTop: 14,
+              display: 'flex', gap: vw < 480 ? 6 : 8, marginTop: vw < 480 ? 6 : 14,
               pointerEvents: 'auto', flexWrap: 'wrap', justifyContent: 'center',
             }}>
               {([
@@ -952,11 +973,23 @@ export default function Home() {
                   </button>
                 )
               })}
+              {vw < 480 && (
+                <button onClick={() => setBrowseOpen(true)} aria-label="Search & browse polls" style={{
+                  background: 'transparent', color: subColor,
+                  border: `1px solid ${day ? 'rgba(42,26,94,0.18)' : 'rgba(245,240,232,0.18)'}`,
+                  borderRadius: 100, padding: '7px 12px',
+                  fontSize: 12, fontWeight: 500, cursor: 'pointer', fontFamily: 'inherit',
+                  display: 'flex', alignItems: 'center', gap: 5,
+                }}>
+                  <span style={{ fontSize: 13 }}>🔍</span>
+                  {polls.length > arena.maxPlanets ? `All ${polls.length}` : 'All'}
+                </button>
+              )}
             </div>
           )}
 
           {/* Browse all polls — always available when there's anything to browse */}
-          {polls.length > 0 && (
+          {polls.length > 0 && vw >= 480 && (
             <button
               onClick={() => setBrowseOpen(true)}
               style={{
@@ -1084,6 +1117,13 @@ export default function Home() {
           {planets.map(({ poll, r, colorA, colorB, floatDur, floatDelay, amp }, idx) => {
             const mid = mixHex(colorA, colorB)
             const gradient = `radial-gradient(circle at 35% 32%, ${colorA} 0%, ${mid} 52%, ${colorB} 100%)`
+            // Already voted here → ring shows how much of the world agrees with you
+            const myChoice = votedMap[poll.id]
+            const mine = myChoice === 1 ? poll.totals.a : poll.totals.b
+            const agreePct = myChoice
+              ? (poll.totals.total > 0 ? Math.round((mine / poll.totals.total) * 100) : 100)
+              : null
+            const ringW = r < 90 ? 4 : 5
             return (
               // Outer div: RAF moves this via transform (drift/bounce)
               <div
@@ -1142,6 +1182,15 @@ export default function Home() {
                   onMouseEnter={e => { hoveredIdxRef.current = idx; (e.currentTarget as HTMLElement).style.animationPlayState = 'paused' }}
                   onMouseLeave={e => { hoveredIdxRef.current = null; (e.currentTarget as HTMLElement).style.animationPlayState = 'running' }}
                 >
+                  {agreePct !== null && (
+                    <span aria-hidden style={{
+                      position: 'absolute', inset: 0, borderRadius: '50%', pointerEvents: 'none',
+                      background: `conic-gradient(rgba(255,255,255,0.96) 0 ${agreePct}%, rgba(255,255,255,0.26) ${agreePct}% 100%)`,
+                      WebkitMask: `radial-gradient(farthest-side, transparent calc(100% - ${ringW}px), #000 calc(100% - ${ringW}px))`,
+                      mask: `radial-gradient(farthest-side, transparent calc(100% - ${ringW}px), #000 calc(100% - ${ringW}px))`,
+                      filter: 'drop-shadow(0 0 6px rgba(255,255,255,0.45))',
+                    }} />
+                  )}
                   <span style={{
                     color: '#fff', fontWeight: 700,
                     fontSize: r > 160 ? 16 : r > 130 ? 15 : r > 100 ? 14 : r > 72 ? 13 : 12,
@@ -1152,7 +1201,16 @@ export default function Home() {
                   }}>
                     {poll.question}
                   </span>
-                  {poll.voteCount > 0 && (
+                  {agreePct !== null ? (
+                    <span style={{
+                      color: '#fff', fontSize: r > 140 ? 12 : 11,
+                      fontWeight: 700, marginTop: 6, letterSpacing: '0.03em',
+                      background: 'rgba(0,0,0,0.22)', borderRadius: 100, padding: '3px 9px',
+                      textShadow: '0 1px 6px rgba(0,0,0,0.3)', whiteSpace: 'nowrap',
+                    }}>
+                      ✓ {t(ch, 'home.agree').replace('{pct}', String(agreePct))}
+                    </span>
+                  ) : poll.voteCount > 0 && (
                     <span style={{
                       color: 'rgba(255,255,255,0.65)',
                       fontSize: r > 140 ? 11 : 10,
