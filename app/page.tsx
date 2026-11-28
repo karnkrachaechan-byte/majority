@@ -78,7 +78,10 @@ const MIN_GAP = 24
 const ASK_R = 54
 const ASK_AMP = 14          // ASK orb's vertical bob, px
 const MIN_READABLE_R = 62   // below this a planet's question is too small to read
-const MAX_FLICK = 16        // fastest a flicked planet can leave your finger, px per frame
+const MAX_FLICK = 22        // fastest a flicked planet can leave your finger, px per frame
+const HOME_PULL = 0.004     // spring strength pulling a planet back to its spot
+const PUSH = 0.03           // how firmly overlapping planets nudge each other apart
+const GLIDE = 0.92          // share of speed kept each frame (lower = stops sooner)
 
 function mixHex(a: string, b: string): string {
   const p = (s: string) => parseInt(s.replace('#', ''), 16)
@@ -498,7 +501,7 @@ export default function Home() {
     const rCap = Math.max(40, Math.min(W / 2, H / 2.32) - 4)
     const scale = Math.min(1, rFit / meanBase)
     const radii = base.map(r => Math.min(r * scale, rCap))
-    const amps = visiblePolls.map((p, i) => Math.round(radii[i] * (0.09 + det(p.id, 99) * 0.07)))
+    const amps = visiblePolls.map((p, i) => Math.round(radii[i] * (0.05 + det(p.id, 99) * 0.04)))
     // Each poll gets its own kind of world, fixed by its id. Rings and moons stick out
     // past the disc, so those planets keep that much extra clearance.
     const kinds = visiblePolls.map(p => planetKind(p.id))
@@ -566,15 +569,17 @@ export default function Home() {
       const r = radii[i]
       const { colorA, colorB } = assignPalette(poll.id)
       const seed = det(poll.id, 99)
-      const floatDur  = 2.8 + seed * 2.8   // 2.8s – 5.6s, each planet different
+      const floatDur  = 4.5 + seed * 3     // 4.5s – 7.5s, a slow breath, each planet different
       const floatDelay = -(seed * floatDur)
       return { poll, r, x: positions[i].x, y: positions[i].y, colorA, colorB, floatDur, floatDelay, amp: amps[i], kind: kinds[i], extra: extras[i] }
     })
   }, [visiblePolls, vw, arena])
 
-  // Physics drift — planets bounce off the walls, the ASK orb and each other
+  // Calm float — each planet rests at its laid-out spot ("home") and only bobs.
+  // A flick sends it gliding; a soft spring brings it home. Planets push each
+  // other apart gently instead of bouncing, so a crowded sky never trembles.
   const containerRefs = useRef<(HTMLDivElement | null)[]>([])
-  const physicsRef = useRef<{ id: string; x: number; y: number; vx: number; vy: number; spd: number }[]>([])
+  const physicsRef = useRef<{ id: string; x: number; y: number; vx: number; vy: number }[]>([])
   const rafRef = useRef<number | null>(null)
   const hoveredIdxRef = useRef<number | null>(null)
   // A planet being dragged by finger/mouse; released with the drag's velocity (a flick)
@@ -634,98 +639,88 @@ export default function Home() {
     const prev = new Map(prevList.map(s => [s.id, s]))
     const stillHere = new Set(planets.map(p => p.poll.id))
     physicsRef.current = planets.map((p, i) => {
-      const angle = det(p.poll.id, 55) * Math.PI * 2
-      const spd = 0.5 + det(p.poll.id, 66) * 0.65
       const old = prev.get(p.poll.id)
-      if (old) return { ...old, spd }
-      // A newcomer floats in where the planet it replaces just was
+      if (old) return old
+      // A newcomer floats in from where the planet it replaces just was
       const gone = prevList[i] && !stillHere.has(prevList[i].id) ? prevList[i] : null
-      return {
-        id: p.poll.id, x: gone ? gone.x : p.x, y: gone ? gone.y : p.y,
-        vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd, spd,
-      }
+      return { id: p.poll.id, x: gone ? gone.x : p.x, y: gone ? gone.y : p.y, vx: 0, vy: 0 }
     })
 
-    // Paint once right away so nothing sits at the top-left corner waiting for the first frame
-    physicsRef.current.forEach((pos, i) => {
+    const paint = () => physicsRef.current.forEach((pos, i) => {
       const el = containerRefs.current[i]
-      if (el) el.style.transform = `translate(${pos.x - planets[i].r}px, ${pos.y - planets[i].r}px)`
+      if (el && planets[i]) el.style.transform = `translate(${pos.x - planets[i].r}px, ${pos.y - planets[i].r}px)`
     })
+    // Paint once right away so nothing sits at the top-left corner waiting for the first frame
+    paint()
 
+    // Walls are soft too: a planet that reaches one loses most of its speed
     const walls = (pos: { x: number; y: number; vx: number; vy: number }, r: number, amp: number, extra: number) => {
       const rx = r + extra   // rings and moons need a little more room at the sides
-      if (pos.x - rx < left)        { pos.x = left + rx;        pos.vx =  Math.abs(pos.vx) }
-      if (pos.x + rx > right)       { pos.x = right - rx;       pos.vx = -Math.abs(pos.vx) }
-      if (pos.y - r < top + amp)    { pos.y = top + amp + r;    pos.vy =  Math.abs(pos.vy) }
-      if (pos.y + r > bottom - amp) { pos.y = bottom - amp - r; pos.vy = -Math.abs(pos.vy) }
+      if (pos.x - rx < left)        { pos.x = left + rx;        pos.vx =  Math.abs(pos.vx) * 0.35 }
+      if (pos.x + rx > right)       { pos.x = right - rx;       pos.vx = -Math.abs(pos.vx) * 0.35 }
+      if (pos.y - r < top + amp)    { pos.y = top + amp + r;    pos.vy =  Math.abs(pos.vy) * 0.35 }
+      if (pos.y + r > bottom - amp) { pos.y = bottom - amp - r; pos.vy = -Math.abs(pos.vy) * 0.35 }
     }
 
-    const tick = () => {
+    let last = performance.now()
+    const tick = (now: number) => {
+      // Same motion on 60Hz and 120Hz screens; a long pause (hidden tab) counts as two frames at most
+      const dt = Math.min(2, Math.max(0.25, (now - last) / 16.67))
+      last = now
       const state = physicsRef.current
       const dragged = dragRef.current?.moved ? dragRef.current.idx : null
-      // A hovered or dragged planet is "held": it doesn't drift and others bounce off it
+      // A hovered or dragged planet is "held": it stays put and others make room for it
       const held = (i: number) => i === hoveredIdxRef.current || i === dragged
 
-      // 1. Drift
-      state.forEach((pos, i) => {
-        if (held(i)) return
-        const planet = planets[i]
-        if (!planet) return
-        pos.vx += (Math.random() - 0.5) * 0.018
-        pos.vy += (Math.random() - 0.5) * 0.018
-        const s = Math.hypot(pos.vx, pos.vy) || 0.001
-        // Above cruising speed (after a flick or a hard bump) ease back down instead of snapping
-        if (s > pos.spd * 2.0) { const f = Math.max(pos.spd * 2.0 / s, 0.965); pos.vx *= f; pos.vy *= f }
-        if (s < pos.spd * 0.3) { pos.vx *= pos.spd * 0.3 / s; pos.vy *= pos.spd * 0.3 / s }
-        pos.x += pos.vx
-        pos.y += pos.vy
-        walls(pos, planet.r, planet.amp, planet.extra)
-      })
-
-      // 2. Planet ↔ planet: separate and swap the velocity along the line between them
+      // 1. Gentle forces: home spring + soft push away from anything too close
+      const ax = new Array<number>(state.length).fill(0)
+      const ay = new Array<number>(state.length).fill(0)
       for (let i = 0; i < state.length; i++) {
+        const pi = planets[i]
+        if (!pi) continue
+        ax[i] += (pi.x - state[i].x) * HOME_PULL
+        ay[i] += (pi.y - state[i].y) * HOME_PULL
         for (let j = i + 1; j < state.length; j++) {
-          const a = state[i], b = state[j]
-          const pa = planets[i], pb = planets[j]
-          if (!pa || !pb) continue
-          const dx = b.x - a.x, dy = b.y - a.y
+          const pj = planets[j]
+          if (!pj) continue
+          const dx = state[j].x - state[i].x, dy = state[j].y - state[i].y
           const dist = Math.hypot(dx, dy) || 0.001
-          const need = pa.r + pb.r + pairGap(pa.amp, pb.amp) + (pa.extra + pb.extra) * 0.5
-          if (dist >= need) continue
+          const over = pi.r + pj.r + pairGap(pi.amp, pj.amp) + (pi.extra + pj.extra) * 0.5 - dist
+          if (over <= 0) continue
+          // If one of the pair is held, the free one takes the whole push
+          const f = over * PUSH * (held(i) || held(j) ? 2 : 1)
           const nx = dx / dist, ny = dy / dist
-          const over = need - dist
-          const wa = held(i) ? 0 : held(j) ? 1 : 0.5   // a held planet stays put
-          const wb = 1 - wa
-          a.x -= nx * over * wa; a.y -= ny * over * wa
-          b.x += nx * over * wb; b.y += ny * over * wb
-          const rel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny
-          if (rel < 0) {
-            if (held(i))      { const vn = b.vx * nx + b.vy * ny; b.vx -= 2 * vn * nx; b.vy -= 2 * vn * ny }
-            else if (held(j)) { const vn = a.vx * nx + a.vy * ny; a.vx -= 2 * vn * nx; a.vy -= 2 * vn * ny }
-            else { a.vx += rel * nx; a.vy += rel * ny; b.vx -= rel * nx; b.vy -= rel * ny }
-          }
+          ax[i] -= nx * f; ay[i] -= ny * f
+          ax[j] += nx * f; ay[j] += ny * f
+        }
+        if (hasAsk) {
+          const dx = state[i].x - askX, dy = state[i].y - askY
+          const dist = Math.hypot(dx, dy) || 0.001
+          const over = pi.r + ASK_R + pairGap(pi.amp, ASK_AMP) - dist
+          if (over > 0) { ax[i] += (dx / dist) * over * PUSH * 2; ay[i] += (dy / dist) * over * PUSH * 2 }
         }
       }
 
-      // 3. Planet ↔ ASK orb (fixed), walls again, then paint
+      // 2. Move
+      const keep = Math.pow(GLIDE, dt)
       state.forEach((pos, i) => {
         const planet = planets[i]
         if (!planet) return
-        if (hasAsk && !held(i)) {
-          const dx = pos.x - askX, dy = pos.y - askY
-          const dist = Math.hypot(dx, dy) || 0.001
-          const need = planet.r + ASK_R + pairGap(planet.amp, ASK_AMP)
-          if (dist < need) {
-            const nx = dx / dist, ny = dy / dist
-            pos.x += nx * (need - dist); pos.y += ny * (need - dist)
-            const vn = pos.vx * nx + pos.vy * ny
-            if (vn < 0) { pos.vx -= 2 * vn * nx; pos.vy -= 2 * vn * ny }
-          }
+        if (held(i)) {
+          pos.vx = 0; pos.vy = 0   // a dragged planet's position is set by the pointer handlers
+        } else {
+          pos.vx = (pos.vx + ax[i] * dt) * keep
+          pos.vy = (pos.vy + ay[i] * dt) * keep
+          // Below a crawl, stop completely — this is what keeps a resting sky perfectly still
+          if (Math.abs(pos.vx) < 0.01 && Math.abs(ax[i]) < 0.002) pos.vx = 0
+          if (Math.abs(pos.vy) < 0.01 && Math.abs(ay[i]) < 0.002) pos.vy = 0
+          pos.x += pos.vx * dt
+          pos.y += pos.vy * dt
         }
         walls(pos, planet.r, planet.amp, planet.extra)
-        const el = containerRefs.current[i]
-        if (el) el.style.transform = `translate(${pos.x - planet.r}px, ${pos.y - planet.r}px)`
       })
+
+      paint()
       rafRef.current = requestAnimationFrame(tick)
     }
 

@@ -44,3 +44,6 @@ next-env.d.ts
 *.backup
 *.bak
 *.swp
+
+# local review pages
+drafts/
