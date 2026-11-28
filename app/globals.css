@@ -133,6 +133,13 @@ body.night {
   50%      { transform: translateY(calc(var(--amp, 10) * 1px)) scale(1.003); }
 }
 
+@keyframes moonOrbit { to { transform: rotate(360deg); } }
+@keyframes voteRipple {
+  from { transform: scale(1);    opacity: 0.85; }
+  to   { transform: scale(1.42); opacity: 0; }
+}
+@keyframes skyIn { from { opacity: 0; } to { opacity: 1; } }
+
 /* ═══════ Cosmos additions ═══════ */
 
 @keyframes cosmosCloudDrift {

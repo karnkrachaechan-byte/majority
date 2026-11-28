@@ -78,6 +78,7 @@ const MIN_GAP = 24
 const ASK_R = 54
 const ASK_AMP = 14          // ASK orb's vertical bob, px
 const MIN_READABLE_R = 62   // below this a planet's question is too small to read
+const MAX_FLICK = 16        // fastest a flicked planet can leave your finger, px per frame
 
 function mixHex(a: string, b: string): string {
   const p = (s: string) => parseInt(s.replace('#', ''), 16)
@@ -100,6 +101,17 @@ function trendingPollId(polls: PollData[]): string | null {
     if (!best || velocity > best.v) best = { id: p.id, v: velocity }
   }
   return best?.id ?? null
+}
+
+type PlanetKind = 'plain' | 'ringed' | 'moon' | 'banded'
+const RING_OVERHANG = 0.22    // how far a ring sticks out past the disc, as a share of the radius
+const MOON_ORBIT_GAP = 8      // px between a planet's edge and its moon's orbit
+function planetKind(id: string): PlanetKind {
+  const k = det(id, 131)
+  return k < 0.28 ? 'plain' : k < 0.54 ? 'ringed' : k < 0.78 ? 'moon' : 'banded'
+}
+function moonSizeFor(r: number): number {
+  return Math.max(10, Math.round(r * 0.13))
 }
 
 // Gap two planets keep between them (covers their independent vertical bob)
@@ -135,6 +147,8 @@ export default function Home() {
   const [sortMode, setSortMode] = useState<'trending' | 'new' | 'top'>('trending')
   const [browseOpen, setBrowseOpen] = useState(false)
   const [browseSearch, setBrowseSearch] = useState('')
+  const [page, setPage] = useState(0)                                  // which "sky" of planets is showing
+  const [ripples, setRipples] = useState<Record<string, number>>({})   // poll id → live votes seen (drives the ripple)
   const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   // Lazy-load fingerprint — only when user is about to vote (saves ~50KB on initial load)
@@ -160,6 +174,7 @@ export default function Home() {
     let active = false
     function onTouchStart(e: TouchEvent) {
       if (window.scrollY > 0 || modal) return
+      if ((e.target as Element | null)?.closest?.('[data-planet]')) return   // flicking a planet
       startY = e.touches[0].clientY
       active = true
     }
@@ -274,6 +289,7 @@ export default function Home() {
       .on('broadcast', { event: 'vote' }, ({ payload }) => {
         const v = payload as { poll_id: string; choice: number }
         if (!pollIds.has(v.poll_id)) return
+        setRipples(r => ({ ...r, [v.poll_id]: (r[v.poll_id] ?? 0) + 1 }))
         setPolls(prev => prev.map(p => {
           if (p.id !== v.poll_id) return p
           const a = p.totals.a + (v.choice === 1 ? 1 : 0)
@@ -331,17 +347,19 @@ export default function Home() {
     const bottom = vh - (small ? 36 : 28)
     const W = Math.max(1, right - left)
     const H = Math.max(1, bottom - top)
-    // Tucked into the top-left corner so no planet can get wedged behind it
+    // ASK orb: tucked into the top-left corner so no planet can get wedged behind it.
+    // Phones use a floating "+" button instead, leaving the whole arena to planets.
+    const hasAsk = !small
     const askX = left + ASK_R + 4
     const askY = top + ASK_R + ASK_AMP
     const density = small ? 0.42 : 0.5
-    const area = Math.max(1, W * H - Math.PI * (ASK_R + 20) ** 2)
+    const area = Math.max(1, W * H - (hasAsk ? Math.PI * (ASK_R + 20) ** 2 : 0))
     const fit = Math.floor((density * area) / (Math.PI * MIN_READABLE_R ** 2))
     const maxPlanets = Math.max(1, Math.min(MAX_PLANETS, fit))
-    return { left, right, top, bottom, W, H, askX, askY, density, area, maxPlanets }
+    return { left, right, top, bottom, W, H, hasAsk, askX, askY, density, area, maxPlanets }
   }, [vw, vh, heroBottom])
 
-  const visiblePolls = useMemo(() => {
+  const sortedPolls = useMemo(() => {
     if (polls.length === 0) return polls
     const scored = polls.map(p => {
       const ageHours = Math.max(0.5, (Date.now() - new Date(p.created_at).getTime()) / 3600000)
@@ -356,13 +374,48 @@ export default function Home() {
     if (sortMode === 'new') sorted = [...scored].sort((a, b) => b.newest - a.newest)
     else if (sortMode === 'top') sorted = [...scored].sort((a, b) => b.top - a.top)
     else sorted = [...scored].sort((a, b) => b.trending - a.trending)
-    return sorted.slice(0, arena.maxPlanets).map(s => s.poll)
-  }, [polls, sortMode, arena.maxPlanets])
+    return sorted.map(s => s.poll)
+  }, [polls, sortMode])
+
+  // Polls are dealt into "skies" of as many planets as fit; swipe or tap the dots to move
+  const pageCount = Math.max(1, Math.ceil(sortedPolls.length / arena.maxPlanets))
+  const curPage = Math.min(page, pageCount - 1)
+  const visiblePolls = useMemo(
+    () => sortedPolls.slice(curPage * arena.maxPlanets, (curPage + 1) * arena.maxPlanets),
+    [sortedPolls, curPage, arena.maxPlanets],
+  )
+
+  // Swipe sideways on empty sky to change page (a drag that starts on a planet flicks it instead)
+  const swipeRef = useRef({ pageCount: 1, blocked: false })
+  useEffect(() => { swipeRef.current = { pageCount, blocked: !!modal || browseOpen } })
+  useEffect(() => {
+    let sx = 0, sy = 0, active = false
+    const start = (e: TouchEvent) => {
+      active = !swipeRef.current.blocked
+        && swipeRef.current.pageCount > 1
+        && !(e.target as Element | null)?.closest?.('[data-planet]')
+      sx = e.touches[0].clientX; sy = e.touches[0].clientY
+    }
+    const end = (e: TouchEvent) => {
+      if (!active) return
+      active = false
+      const dx = e.changedTouches[0].clientX - sx
+      const dy = e.changedTouches[0].clientY - sy
+      if (Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.4) return
+      setPage(p => {
+        const cur = Math.min(p, swipeRef.current.pageCount - 1)
+        return Math.max(0, Math.min(swipeRef.current.pageCount - 1, cur + (dx < 0 ? 1 : -1)))
+      })
+    }
+    window.addEventListener('touchstart', start, { passive: true })
+    window.addEventListener('touchend', end, { passive: true })
+    return () => { window.removeEventListener('touchstart', start); window.removeEventListener('touchend', end) }
+  }, [])
 
   const planets = useMemo(() => {
     const n = visiblePolls.length
     if (n === 0) return []
-    const { left, right, top, bottom, W, H, askX, askY, density, area } = arena
+    const { left, right, top, bottom, W, H, hasAsk, askX, askY, density, area } = arena
 
     // Size by votes, then shrink together so every planet fits without overlapping
     const minR = vw < 480 ? 90  : vw < 768 ? 115 : 140
@@ -374,6 +427,11 @@ export default function Home() {
     const scale = Math.min(1, rFit / meanBase)
     const radii = base.map(r => Math.min(r * scale, rCap))
     const amps = visiblePolls.map((p, i) => Math.round(radii[i] * (0.09 + det(p.id, 99) * 0.07)))
+    // Each poll gets its own kind of world, fixed by its id. Rings and moons stick out
+    // past the disc, so those planets keep that much extra clearance.
+    const kinds = visiblePolls.map(p => planetKind(p.id))
+    const extras = radii.map((r, i) =>
+      kinds[i] === 'ringed' ? r * RING_OVERHANG : kinds[i] === 'moon' ? MOON_ORBIT_GAP + moonSizeFor(r) / 2 : 0)
 
     // Start on a loose grid across the arena…
     const meanR = radii.reduce((s, r) => s + r, 0) / n
@@ -382,6 +440,13 @@ export default function Home() {
     const positions = visiblePolls.map((poll, i) => {
       const col = i % cols, row = Math.floor(i / cols)
       const inRow = row === rows - 1 ? n - row * cols : cols
+      // A single column zig-zags left/right so tall stacks have room to breathe
+      if (cols === 1 && n > 1) {
+        return {
+          x: i % 2 === 0 ? left + radii[i] + extras[i] : right - radii[i] - extras[i],
+          y: top + (H * (row + 0.5)) / rows,
+        }
+      }
       return {
         x: left + (W * (col + 0.5)) / inRow + (det(poll.id, 11) - 0.5) * radii[i] * 0.3,
         y: top + (H * (row + 0.5)) / rows + (det(poll.id, 22) - 0.5) * radii[i] * 0.3,
@@ -390,7 +455,7 @@ export default function Home() {
 
     // …then push planets off each other, off the ASK orb, and back inside the walls
     const clamp = (i: number) => {
-      const r = radii[i], a = amps[i]
+      const r = radii[i] + extras[i], a = amps[i]
       positions[i].x = Math.min(Math.max(positions[i].x, left + r), Math.max(left + r, right - r))
       positions[i].y = Math.min(Math.max(positions[i].y, top + a + r), Math.max(top + a + r, bottom - a - r))
     }
@@ -402,7 +467,7 @@ export default function Home() {
           const dx = positions[j].x - positions[i].x
           const dy = positions[j].y - positions[i].y
           const dist = Math.hypot(dx, dy) || 0.001
-          const need = radii[i] + radii[j] + pairGap(amps[i], amps[j])
+          const need = radii[i] + radii[j] + pairGap(amps[i], amps[j]) + (extras[i] + extras[j]) * 0.5
           if (dist < need) {
             const over = (need - dist) / 2
             const nx = dx / dist, ny = dy / dist
@@ -415,7 +480,7 @@ export default function Home() {
         const dy = positions[i].y - askY
         const dist = Math.hypot(dx, dy) || 0.001
         const need = radii[i] + ASK_R + pairGap(amps[i], ASK_AMP)
-        if (dist < need) {
+        if (hasAsk && dist < need) {
           positions[i].x += (dx / dist) * (need - dist)
           positions[i].y += (dy / dist) * (need - dist)
           moved = true
@@ -431,7 +496,7 @@ export default function Home() {
       const seed = det(poll.id, 99)
       const floatDur  = 2.8 + seed * 2.8   // 2.8s – 5.6s, each planet different
       const floatDelay = -(seed * floatDur)
-      return { poll, r, x: positions[i].x, y: positions[i].y, colorA, colorB, floatDur, floatDelay, amp: amps[i] }
+      return { poll, r, x: positions[i].x, y: positions[i].y, colorA, colorB, floatDur, floatDelay, amp: amps[i], kind: kinds[i], extra: extras[i] }
     })
   }, [visiblePolls, vw, arena])
 
@@ -440,10 +505,53 @@ export default function Home() {
   const physicsRef = useRef<{ id: string; x: number; y: number; vx: number; vy: number; spd: number }[]>([])
   const rafRef = useRef<number | null>(null)
   const hoveredIdxRef = useRef<number | null>(null)
+  // A planet being dragged by finger/mouse; released with the drag's velocity (a flick)
+  const dragRef = useRef<{
+    idx: number; startPX: number; startPY: number; startX: number; startY: number
+    lastPX: number; lastPY: number; lastT: number; vx: number; vy: number; moved: boolean
+  } | null>(null)
+  const suppressClickRef = useRef(false)
+
+  function planetPointerDown(e: React.PointerEvent<HTMLButtonElement>, idx: number) {
+    suppressClickRef.current = false
+    const pos = physicsRef.current[idx]
+    if (!pos || (e.pointerType === 'mouse' && e.button !== 0)) return
+    dragRef.current = {
+      idx, startPX: e.clientX, startPY: e.clientY, startX: pos.x, startY: pos.y,
+      lastPX: e.clientX, lastPY: e.clientY, lastT: e.timeStamp, vx: 0, vy: 0, moved: false,
+    }
+    try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* pointer already gone */ }
+  }
+  function planetPointerMove(e: React.PointerEvent<HTMLButtonElement>, idx: number) {
+    const d = dragRef.current
+    const pos = physicsRef.current[idx]
+    if (!d || d.idx !== idx || !pos) return
+    const dx = e.clientX - d.startPX, dy = e.clientY - d.startPY
+    if (!d.moved && Math.hypot(dx, dy) < 8) return   // still a tap
+    d.moved = true
+    pos.x = d.startX + dx
+    pos.y = d.startY + dy
+    const dt = Math.max(1, e.timeStamp - d.lastT)
+    d.vx = d.vx * 0.5 + ((e.clientX - d.lastPX) / dt) * 16.7 * 0.5   // px per frame, smoothed
+    d.vy = d.vy * 0.5 + ((e.clientY - d.lastPY) / dt) * 16.7 * 0.5
+    d.lastPX = e.clientX; d.lastPY = e.clientY; d.lastT = e.timeStamp
+  }
+  function planetPointerUp(e: React.PointerEvent<HTMLButtonElement>, idx: number) {
+    const d = dragRef.current
+    if (!d || d.idx !== idx) return
+    dragRef.current = null
+    const pos = physicsRef.current[idx]
+    if (!d.moved || !pos) return
+    suppressClickRef.current = true   // a drag is not a tap — don't open the poll
+    const stale = e.timeStamp - d.lastT > 120   // held still before letting go → no throw
+    const cap = (v: number) => Math.max(-MAX_FLICK, Math.min(MAX_FLICK, v))
+    pos.vx = stale ? 0 : cap(d.vx)
+    pos.vy = stale ? 0 : cap(d.vy)
+  }
 
   useEffect(() => {
     if (planets.length === 0) return
-    const { left, right, top, bottom, askX, askY } = arena
+    const { left, right, top, bottom, hasAsk, askX, askY } = arena
 
     // Keep a planet where it is when the list refreshes (e.g. a live vote arrives)
     const prev = new Map(physicsRef.current.map(s => [s.id, s]))
@@ -456,30 +564,34 @@ export default function Home() {
         : { id: p.poll.id, x: p.x, y: p.y, vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd, spd }
     })
 
-    const walls = (pos: { x: number; y: number; vx: number; vy: number }, r: number, amp: number) => {
-      if (pos.x - r < left)         { pos.x = left + r;         pos.vx =  Math.abs(pos.vx) }
-      if (pos.x + r > right)        { pos.x = right - r;        pos.vx = -Math.abs(pos.vx) }
+    const walls = (pos: { x: number; y: number; vx: number; vy: number }, r: number, amp: number, extra: number) => {
+      const rx = r + extra   // rings and moons need a little more room at the sides
+      if (pos.x - rx < left)        { pos.x = left + rx;        pos.vx =  Math.abs(pos.vx) }
+      if (pos.x + rx > right)       { pos.x = right - rx;       pos.vx = -Math.abs(pos.vx) }
       if (pos.y - r < top + amp)    { pos.y = top + amp + r;    pos.vy =  Math.abs(pos.vy) }
       if (pos.y + r > bottom - amp) { pos.y = bottom - amp - r; pos.vy = -Math.abs(pos.vy) }
     }
 
     const tick = () => {
       const state = physicsRef.current
-      const hovered = hoveredIdxRef.current
+      const dragged = dragRef.current?.moved ? dragRef.current.idx : null
+      // A hovered or dragged planet is "held": it doesn't drift and others bounce off it
+      const held = (i: number) => i === hoveredIdxRef.current || i === dragged
 
       // 1. Drift
       state.forEach((pos, i) => {
-        if (i === hovered) return
+        if (held(i)) return
         const planet = planets[i]
         if (!planet) return
         pos.vx += (Math.random() - 0.5) * 0.018
         pos.vy += (Math.random() - 0.5) * 0.018
         const s = Math.hypot(pos.vx, pos.vy) || 0.001
-        if (s > pos.spd * 2.0) { pos.vx *= pos.spd * 2.0 / s; pos.vy *= pos.spd * 2.0 / s }
+        // Above cruising speed (after a flick or a hard bump) ease back down instead of snapping
+        if (s > pos.spd * 2.0) { const f = Math.max(pos.spd * 2.0 / s, 0.965); pos.vx *= f; pos.vy *= f }
         if (s < pos.spd * 0.3) { pos.vx *= pos.spd * 0.3 / s; pos.vy *= pos.spd * 0.3 / s }
         pos.x += pos.vx
         pos.y += pos.vy
-        walls(pos, planet.r, planet.amp)
+        walls(pos, planet.r, planet.amp, planet.extra)
       })
 
       // 2. Planet ↔ planet: separate and swap the velocity along the line between them
@@ -490,18 +602,18 @@ export default function Home() {
           if (!pa || !pb) continue
           const dx = b.x - a.x, dy = b.y - a.y
           const dist = Math.hypot(dx, dy) || 0.001
-          const need = pa.r + pb.r + pairGap(pa.amp, pb.amp)
+          const need = pa.r + pb.r + pairGap(pa.amp, pb.amp) + (pa.extra + pb.extra) * 0.5
           if (dist >= need) continue
           const nx = dx / dist, ny = dy / dist
           const over = need - dist
-          const wa = i === hovered ? 0 : j === hovered ? 1 : 0.5   // a hovered planet stays put
+          const wa = held(i) ? 0 : held(j) ? 1 : 0.5   // a held planet stays put
           const wb = 1 - wa
           a.x -= nx * over * wa; a.y -= ny * over * wa
           b.x += nx * over * wb; b.y += ny * over * wb
           const rel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny
           if (rel < 0) {
-            if (i === hovered)      { const vn = b.vx * nx + b.vy * ny; b.vx -= 2 * vn * nx; b.vy -= 2 * vn * ny }
-            else if (j === hovered) { const vn = a.vx * nx + a.vy * ny; a.vx -= 2 * vn * nx; a.vy -= 2 * vn * ny }
+            if (held(i))      { const vn = b.vx * nx + b.vy * ny; b.vx -= 2 * vn * nx; b.vy -= 2 * vn * ny }
+            else if (held(j)) { const vn = a.vx * nx + a.vy * ny; a.vx -= 2 * vn * nx; a.vy -= 2 * vn * ny }
             else { a.vx += rel * nx; a.vy += rel * ny; b.vx -= rel * nx; b.vy -= rel * ny }
           }
         }
@@ -511,7 +623,7 @@ export default function Home() {
       state.forEach((pos, i) => {
         const planet = planets[i]
         if (!planet) return
-        if (i !== hovered) {
+        if (hasAsk && !held(i)) {
           const dx = pos.x - askX, dy = pos.y - askY
           const dist = Math.hypot(dx, dy) || 0.001
           const need = planet.r + ASK_R + pairGap(planet.amp, ASK_AMP)
@@ -521,8 +633,8 @@ export default function Home() {
             const vn = pos.vx * nx + pos.vy * ny
             if (vn < 0) { pos.vx -= 2 * vn * nx; pos.vy -= 2 * vn * ny }
           }
-          walls(pos, planet.r, planet.amp)
         }
+        walls(pos, planet.r, planet.amp, planet.extra)
         const el = containerRefs.current[i]
         if (el) el.style.transform = `translate(${pos.x - planet.r}px, ${pos.y - planet.r}px)`
       })
@@ -551,6 +663,11 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pollIdsKey, modal])
 
+  // After voting: the next poll this browser hasn't answered yet, in the current order
+  const nextPoll = modal
+    ? sortedPolls.find(p => p.id !== modal.poll.id && !votedMap[p.id]) ?? null
+    : null
+
   const totalVotes = polls.reduce((s, p) => s + p.voteCount, 0)
   const trendingId = useMemo(() => trendingPollId(polls), [polls])
   const ch = channel || 'global'
@@ -575,8 +692,9 @@ export default function Home() {
     setModal(null)
   }
 
-  async function openModal(poll: PollData, colorA: string, colorB: string) {
-    if (modal) return
+  async function openModal(poll: PollData, colorA: string, colorB: string, replace = false) {
+    if (modal && !replace) return
+    if (countdownRef.current) { clearInterval(countdownRef.current); countdownRef.current = null }
     setShareCopied(false)
     if (showHint) dismissHint()
     const stored = typeof window !== 'undefined' ? localStorage.getItem(`voted_${poll.id}`) : null
@@ -771,7 +889,8 @@ export default function Home() {
       )}
 
       <div style={{
-        position: 'absolute', top: '10%', right: '5%',
+        // Phones: sits in the header gap so it doesn't cover the headline or chips
+        position: 'absolute', top: vw < 480 ? 6 : '10%', right: vw < 480 ? '32%' : '5%',
         width: vw < 480 ? 70 : day ? 140 : 120,
         height: vw < 480 ? 70 : day ? 140 : 120,
         borderRadius: '50%',
@@ -952,7 +1071,7 @@ export default function Home() {
               ] as const).map(opt => {
                 const active = sortMode === opt.id
                 return (
-                  <button key={opt.id} onClick={() => setSortMode(opt.id)} style={{
+                  <button key={opt.id} onClick={() => { setSortMode(opt.id); setPage(0) }} style={{
                     background: active
                       ? (day ? 'rgba(42,26,94,0.9)' : 'rgba(245,240,232,0.15)')
                       : 'transparent',
@@ -989,6 +1108,49 @@ export default function Home() {
           )}
 
           {/* Browse all polls — always available when there's anything to browse */}
+          {/* Sky pager — shown when there are more polls than planets that fit */}
+          {pageCount > 1 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 2, pointerEvents: 'auto' }}>
+              <button
+                aria-label="Previous sky" disabled={curPage === 0}
+                onClick={() => setPage(Math.max(0, curPage - 1))}
+                style={{
+                  background: 'none', border: 'none', color: subColor, fontSize: 18, lineHeight: 1,
+                  padding: '4px 10px', cursor: curPage === 0 ? 'default' : 'pointer',
+                  opacity: curPage === 0 ? 0.25 : 0.9, fontFamily: 'inherit',
+                }}
+              >‹</button>
+              {pageCount <= 8 ? Array.from({ length: pageCount }, (_, i) => (
+                <button
+                  key={i} aria-label={`Sky ${i + 1} of ${pageCount}`} aria-current={i === curPage}
+                  onClick={() => setPage(i)}
+                  style={{ background: 'none', border: 'none', padding: '8px 4px', cursor: 'pointer' }}
+                >
+                  <span style={{
+                    display: 'block', height: 6, borderRadius: 6,
+                    width: i === curPage ? 18 : 6,
+                    background: i === curPage ? textColor : subColor,
+                    opacity: i === curPage ? 0.9 : 0.4,
+                    transition: 'all 0.2s ease',
+                  }} />
+                </button>
+              )) : (
+                <span style={{ fontSize: 12, fontWeight: 600, color: subColor, padding: '0 6px', letterSpacing: '0.04em' }}>
+                  {curPage + 1} / {pageCount}
+                </span>
+              )}
+              <button
+                aria-label="Next sky" disabled={curPage === pageCount - 1}
+                onClick={() => setPage(Math.min(pageCount - 1, curPage + 1))}
+                style={{
+                  background: 'none', border: 'none', color: subColor, fontSize: 18, lineHeight: 1,
+                  padding: '4px 10px', cursor: curPage === pageCount - 1 ? 'default' : 'pointer',
+                  opacity: curPage === pageCount - 1 ? 0.25 : 0.9, fontFamily: 'inherit',
+                }}
+              >›</button>
+            </div>
+          )}
+
           {polls.length > 0 && vw >= 480 && (
             <button
               onClick={() => setBrowseOpen(true)}
@@ -1109,18 +1271,27 @@ export default function Home() {
 
       {/* Planet cluster */}
       {!loading && polls.length > 0 && (
-        <div style={{
+        <div key={`${sortMode}-${curPage}`} style={{
           position: 'absolute', inset: 0, zIndex: 5,
           transform: `translate3d(${mouse.x * 18}px, ${mouse.y * 10}px, 0)`,
           transition: 'transform 0.4s cubic-bezier(0.2,0.8,0.2,1)',
+          animation: 'skyIn 0.45s ease',
         }}>
-          {planets.map(({ poll, r, colorA, colorB, floatDur, floatDelay, amp }, idx) => {
+          {planets.map(({ poll, r, colorA, colorB, floatDur, floatDelay, amp, kind }, idx) => {
             const mid = mixHex(colorA, colorB)
             const gradient = `radial-gradient(circle at 35% 32%, ${colorA} 0%, ${mid} 52%, ${colorB} 100%)`
             // Already voted here → neutral "voted" ring. No numbers on the planet:
             // results stay inside the poll so the sky never nudges anyone's opinion.
             const hasVoted = !!votedMap[poll.id]
             const ringW = r < 90 ? 3 : 4
+            const lookSeed = det(poll.id, 78)
+            const saturnRing: React.CSSProperties = {
+              position: 'absolute', left: `${-RING_OVERHANG * 50}%`, right: `${-RING_OVERHANG * 50}%`, top: '38%', bottom: '38%',
+              borderRadius: '50%', pointerEvents: 'none',
+              border: `${r < 90 ? 3 : 4}px solid rgba(255,255,255,0.6)`,
+              transform: `rotate(${-24 + lookSeed * 14}deg)`,
+            }
+            const moonSize = moonSizeFor(r)
             return (
               // Outer div: RAF moves this via transform (drift/bounce)
               <div
@@ -1161,32 +1332,84 @@ export default function Home() {
                 )}
                 {/* Inner button: CSS planetFloat handles the vertical bob */}
                 <button
-                  onClick={() => openModal(poll, colorA, colorB)}
+                  data-planet
+                  onClick={() => {
+                    if (suppressClickRef.current) { suppressClickRef.current = false; return }   // was a drag
+                    openModal(poll, colorA, colorB)
+                  }}
                   aria-label={poll.question}
                   style={{
                     position: 'absolute', inset: 0,
                     borderRadius: '50%', border: 'none', cursor: 'pointer',
-                    background: gradient,
-                    boxShadow: `0 0 70px ${colorA}33, 0 0 120px ${colorB}22, 0 8px 32px ${colorA}66, inset 0 -10px 24px rgba(0,0,0,0.18)`,
+                    background: 'transparent',
                     display: 'flex', flexDirection: 'column',
                     alignItems: 'center', justifyContent: 'center',
                     textAlign: 'center', padding: r < 80 ? 8 : 14,
                     ['--amp' as string]: String(amp),
                     animation: `planetFloat ${floatDur}s ease-in-out ${floatDelay}s infinite`,
-                    transition: 'box-shadow 0.3s ease',
-                    pointerEvents: 'auto',
+                    pointerEvents: 'auto', touchAction: 'none',
                   }}
-                  onMouseEnter={e => { hoveredIdxRef.current = idx; (e.currentTarget as HTMLElement).style.animationPlayState = 'paused' }}
-                  onMouseLeave={e => { hoveredIdxRef.current = null; (e.currentTarget as HTMLElement).style.animationPlayState = 'running' }}
+                  onPointerDown={e => planetPointerDown(e, idx)}
+                  onPointerMove={e => planetPointerMove(e, idx)}
+                  onPointerUp={e => planetPointerUp(e, idx)}
+                  onPointerCancel={e => planetPointerUp(e, idx)}
+                  onPointerEnter={e => {
+                    if (e.pointerType !== 'mouse') return
+                    hoveredIdxRef.current = idx; e.currentTarget.style.animationPlayState = 'paused'
+                  }}
+                  onPointerLeave={e => {
+                    if (e.pointerType !== 'mouse') return
+                    hoveredIdxRef.current = null; e.currentTarget.style.animationPlayState = 'running'
+                  }}
                 >
+                  {/* Ring, far side — sits behind the planet */}
+                  {kind === 'ringed' && <span aria-hidden style={{ ...saturnRing, zIndex: 0 }} />}
+                  {/* The planet itself */}
+                  <span aria-hidden style={{
+                    position: 'absolute', inset: 0, borderRadius: '50%', zIndex: 1, pointerEvents: 'none',
+                    background: gradient,
+                    boxShadow: `0 0 70px ${colorA}33, 0 0 120px ${colorB}22, 0 8px 32px ${colorA}66, inset 0 -10px 24px rgba(0,0,0,0.18)`,
+                  }} />
+                  {kind === 'banded' && (
+                    <span aria-hidden style={{
+                      position: 'absolute', inset: 0, borderRadius: '50%', zIndex: 1, pointerEvents: 'none',
+                      background: `repeating-linear-gradient(${Math.round(8 + lookSeed * 24)}deg, rgba(255,255,255,0.13) 0 ${Math.round(r * 0.1)}px, rgba(255,255,255,0) ${Math.round(r * 0.1)}px ${Math.round(r * 0.24)}px, rgba(0,0,0,0.06) ${Math.round(r * 0.24)}px ${Math.round(r * 0.3)}px, rgba(0,0,0,0) ${Math.round(r * 0.3)}px ${Math.round(r * 0.42)}px)`,
+                    }} />
+                  )}
+                  {/* Ring, near side — a faint arc across the lower half */}
+                  {kind === 'ringed' && (
+                    <span aria-hidden style={{ ...saturnRing, zIndex: 2, opacity: 0.4, clipPath: 'inset(50% 0 0 0)' }} />
+                  )}
+                  {kind === 'moon' && (
+                    <span aria-hidden style={{
+                      position: 'absolute', inset: -MOON_ORBIT_GAP, borderRadius: '50%', zIndex: 3, pointerEvents: 'none',
+                      animation: `moonOrbit ${Math.round(16 + lookSeed * 12)}s linear ${-Math.round(lookSeed * 16)}s infinite`,
+                    }}>
+                      <span style={{
+                        position: 'absolute', top: -moonSize / 2, left: '50%', marginLeft: -moonSize / 2,
+                        width: moonSize, height: moonSize, borderRadius: '50%',
+                        background: `radial-gradient(circle at 35% 30%, #fff 0%, ${colorB} 100%)`,
+                        boxShadow: '0 0 8px rgba(255,255,255,0.55)',
+                      }} />
+                    </span>
+                  )}
                   {hasVoted && (
                     <span aria-hidden style={{
-                      position: 'absolute', inset: 0, borderRadius: '50%', pointerEvents: 'none',
+                      position: 'absolute', inset: 0, borderRadius: '50%', pointerEvents: 'none', zIndex: 2,
                       border: `${ringW}px solid rgba(255,255,255,0.8)`,
                       boxShadow: '0 0 10px rgba(255,255,255,0.35)',
                     }} />
                   )}
+                  {/* A live vote just landed here */}
+                  {ripples[poll.id] && (
+                    <span key={ripples[poll.id]} aria-hidden style={{
+                      position: 'absolute', inset: 0, borderRadius: '50%', pointerEvents: 'none', zIndex: 2,
+                      border: '2px solid rgba(255,255,255,0.85)',
+                      animation: 'voteRipple 1.1s ease-out forwards',
+                    }} />
+                  )}
                   <span style={{
+                    position: 'relative', zIndex: 3,
                     color: '#fff', fontWeight: 700,
                     fontSize: r > 160 ? 16 : r > 130 ? 15 : r > 100 ? 14 : r > 72 ? 13 : 12,
                     lineHeight: 1.35, textShadow: '0 1px 10px rgba(0,0,0,0.4)',
@@ -1198,6 +1421,7 @@ export default function Home() {
                   </span>
                   {hasVoted ? (
                     <span style={{
+                      position: 'relative', zIndex: 3,
                       color: '#fff', fontSize: r > 140 ? 12 : 11,
                       fontWeight: 700, marginTop: 6, letterSpacing: '0.03em',
                       background: 'rgba(0,0,0,0.22)', borderRadius: 100, padding: '3px 9px',
@@ -1207,6 +1431,7 @@ export default function Home() {
                     </span>
                   ) : poll.voteCount > 0 && (
                     <span style={{
+                      position: 'relative', zIndex: 3,
                       color: 'rgba(255,255,255,0.65)',
                       fontSize: r > 140 ? 11 : 10,
                       fontWeight: 500, marginTop: 6,
@@ -1221,8 +1446,8 @@ export default function Home() {
             )
           })}
 
-          {/* ASK planet — crystal clear glass orb */}
-          {(() => {
+          {/* ASK planet — crystal clear glass orb (larger screens) */}
+          {arena.hasAsk && (() => {
             const r = ASK_R
             const dashLen = (2 * Math.PI * (r - 2)) / 12
             return (
@@ -1619,8 +1844,24 @@ export default function Home() {
                         )
                       })()}
 
-                      {/* Share button */}
-                      <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                      {/* Next unanswered poll + share */}
+                      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'center' }}>
+                        {nextPoll && (
+                          <button
+                            onClick={() => {
+                              const next = assignPalette(nextPoll.id)
+                              openModal(nextPoll, next.colorA, next.colorB, true)
+                            }}
+                            style={{
+                              background: '#fff', border: '1px solid #fff',
+                              color: '#1a0e3a', fontSize: 13, fontWeight: 700,
+                              padding: '10px 22px', borderRadius: 100, cursor: 'pointer',
+                              boxShadow: '0 6px 20px rgba(0,0,0,0.25)',
+                            }}
+                          >
+                            {t(ch, 'home.next')} →
+                          </button>
+                        )}
                         <button
                           onClick={handleShare}
                           style={{
@@ -1773,7 +2014,7 @@ export default function Home() {
                   ] as const).map(opt => {
                     const active = sortMode === opt.id
                     return (
-                      <button key={opt.id} onClick={() => setSortMode(opt.id)} style={{
+                      <button key={opt.id} onClick={() => { setSortMode(opt.id); setPage(0) }} style={{
                         background: active
                           ? (day ? 'rgba(42,26,94,0.9)' : 'rgba(245,240,232,0.18)')
                           : 'transparent',
@@ -1865,12 +2106,31 @@ export default function Home() {
         )
       })()}
 
+      {/* Phones: floating "+" to ask a question (replaces the ASK orb) */}
+      {!loading && polls.length > 0 && !arena.hasAsk && !modal && !browseOpen && (
+        <button
+          onClick={() => router.push('/create')}
+          aria-label="Ask the world a question"
+          style={{
+            position: 'fixed', right: 16, bottom: 46, zIndex: 95,
+            width: 54, height: 54, borderRadius: '50%', border: 'none', cursor: 'pointer',
+            background: day ? '#2a1a5e' : '#f5f0e8',
+            color: day ? '#fff' : '#1a0e3a',
+            fontSize: 30, fontWeight: 300, lineHeight: 1, fontFamily: 'inherit',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', paddingBottom: 3,
+            boxShadow: day ? '0 10px 28px rgba(42,26,94,0.4)' : '0 10px 28px rgba(0,0,0,0.5)',
+          }}
+        >
+          +
+        </button>
+      )}
+
       {/* First-visit hint */}
       {showHint && !loading && polls.length > 0 && !modal && (
         <div
           onClick={dismissHint}
           style={{
-            position: 'fixed', bottom: 70, left: '50%',
+            position: 'fixed', bottom: arena.hasAsk ? 70 : 112, left: '50%',
             transform: 'translateX(-50%)', zIndex: 90,
             background: day ? 'rgba(42,26,94,0.92)' : 'rgba(245,240,232,0.92)',
             color: day ? '#fff' : '#1a0e3a',
