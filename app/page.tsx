@@ -1117,13 +1117,10 @@ export default function Home() {
           {planets.map(({ poll, r, colorA, colorB, floatDur, floatDelay, amp }, idx) => {
             const mid = mixHex(colorA, colorB)
             const gradient = `radial-gradient(circle at 35% 32%, ${colorA} 0%, ${mid} 52%, ${colorB} 100%)`
-            // Already voted here → ring shows how much of the world agrees with you
-            const myChoice = votedMap[poll.id]
-            const mine = myChoice === 1 ? poll.totals.a : poll.totals.b
-            const agreePct = myChoice
-              ? (poll.totals.total > 0 ? Math.round((mine / poll.totals.total) * 100) : 100)
-              : null
-            const ringW = r < 90 ? 4 : 5
+            // Already voted here → neutral "voted" ring. No numbers on the planet:
+            // results stay inside the poll so the sky never nudges anyone's opinion.
+            const hasVoted = !!votedMap[poll.id]
+            const ringW = r < 90 ? 3 : 4
             return (
               // Outer div: RAF moves this via transform (drift/bounce)
               <div
@@ -1182,13 +1179,11 @@ export default function Home() {
                   onMouseEnter={e => { hoveredIdxRef.current = idx; (e.currentTarget as HTMLElement).style.animationPlayState = 'paused' }}
                   onMouseLeave={e => { hoveredIdxRef.current = null; (e.currentTarget as HTMLElement).style.animationPlayState = 'running' }}
                 >
-                  {agreePct !== null && (
+                  {hasVoted && (
                     <span aria-hidden style={{
                       position: 'absolute', inset: 0, borderRadius: '50%', pointerEvents: 'none',
-                      background: `conic-gradient(rgba(255,255,255,0.96) 0 ${agreePct}%, rgba(255,255,255,0.26) ${agreePct}% 100%)`,
-                      WebkitMask: `radial-gradient(farthest-side, transparent calc(100% - ${ringW}px), #000 calc(100% - ${ringW}px))`,
-                      mask: `radial-gradient(farthest-side, transparent calc(100% - ${ringW}px), #000 calc(100% - ${ringW}px))`,
-                      filter: 'drop-shadow(0 0 6px rgba(255,255,255,0.45))',
+                      border: `${ringW}px solid rgba(255,255,255,0.8)`,
+                      boxShadow: '0 0 10px rgba(255,255,255,0.35)',
                     }} />
                   )}
                   <span style={{
@@ -1201,14 +1196,14 @@ export default function Home() {
                   }}>
                     {poll.question}
                   </span>
-                  {agreePct !== null ? (
+                  {hasVoted ? (
                     <span style={{
                       color: '#fff', fontSize: r > 140 ? 12 : 11,
                       fontWeight: 700, marginTop: 6, letterSpacing: '0.03em',
                       background: 'rgba(0,0,0,0.22)', borderRadius: 100, padding: '3px 9px',
                       textShadow: '0 1px 6px rgba(0,0,0,0.3)', whiteSpace: 'nowrap',
                     }}>
-                      ✓ {t(ch, 'home.agree').replace('{pct}', String(agreePct))}
+                      ✓ {t(ch, 'home.voted')}
                     </span>
                   ) : poll.voteCount > 0 && (
                     <span style={{
