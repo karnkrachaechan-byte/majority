@@ -511,6 +511,7 @@ export default function Home() {
     lastPX: number; lastPY: number; lastT: number; vx: number; vy: number; moved: boolean
   } | null>(null)
   const suppressClickRef = useRef(false)
+  const lastArenaRef = useRef<object | null>(null)
 
   function planetPointerDown(e: React.PointerEvent<HTMLButtonElement>, idx: number) {
     suppressClickRef.current = false
@@ -553,8 +554,11 @@ export default function Home() {
     if (planets.length === 0) return
     const { left, right, top, bottom, hasAsk, askX, askY } = arena
 
-    // Keep a planet where it is when the list refreshes (e.g. a live vote arrives)
-    const prev = new Map(physicsRef.current.map(s => [s.id, s]))
+    // Keep a planet where it is when the list refreshes (e.g. a live vote arrives) —
+    // but if the arena itself changed size, start everyone from the fresh layout
+    const sameArena = lastArenaRef.current === arena
+    lastArenaRef.current = arena
+    const prev = new Map(sameArena ? physicsRef.current.map(s => [s.id, s]) : [])
     physicsRef.current = planets.map(p => {
       const angle = det(p.poll.id, 55) * Math.PI * 2
       const spd = 0.5 + det(p.poll.id, 66) * 0.65
@@ -562,6 +566,12 @@ export default function Home() {
       return old
         ? { ...old, spd }
         : { id: p.poll.id, x: p.x, y: p.y, vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd, spd }
+    })
+
+    // Paint once right away so nothing sits at the top-left corner waiting for the first frame
+    physicsRef.current.forEach((pos, i) => {
+      const el = containerRefs.current[i]
+      if (el) el.style.transform = `translate(${pos.x - planets[i].r}px, ${pos.y - planets[i].r}px)`
     })
 
     const walls = (pos: { x: number; y: number; vx: number; vy: number }, r: number, amp: number, extra: number) => {
