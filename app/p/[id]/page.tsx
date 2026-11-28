@@ -1,10 +1,11 @@
 // Server-rendered share landing page.
 // Generates dynamic OG metadata so Telegram/WhatsApp/Twitter previews
-// show the actual poll question. Real users are redirected to the home
-// page with ?poll=ID, which auto-opens the modal.
+// show the actual poll question. It renders the home page directly (no
+// redirect — crawlers that follow a redirect would read the generic home
+// tags instead); the home page sees /p/ID and auto-opens that poll.
 
 import type { Metadata } from 'next'
-import { redirect } from 'next/navigation'
+import Home from '../../page'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 
 interface Params { id: string }
@@ -47,8 +48,6 @@ export async function generateMetadata({ params }: { params: Promise<Params> }):
   }
 }
 
-export default async function SharePage({ params }: { params: Promise<Params> }) {
-  const { id } = await params
-  // Redirect users to the home page with the poll modal auto-opening
-  redirect(`/?poll=${id}`)
+export default function SharePage() {
+  return <Home />
 }

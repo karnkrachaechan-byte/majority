@@ -76,6 +76,8 @@ function formatVotes(n: number): string {
 
 const MIN_GAP = 24
 const ASK_R = 54
+const ASK_AMP = 14          // ASK orb's vertical bob, px
+const MIN_READABLE_R = 62   // below this a planet's question is too small to read
 
 function mixHex(a: string, b: string): string {
   const p = (s: string) => parseInt(s.replace('#', ''), 16)
@@ -98,6 +100,11 @@ function trendingPollId(polls: PollData[]): string | null {
     if (!best || velocity > best.v) best = { id: p.id, v: velocity }
   }
   return best?.id ?? null
+}
+
+// Gap two planets keep between them (covers their independent vertical bob)
+function pairGap(ampA: number, ampB: number): number {
+  return (ampA + ampB) * 0.7 + 6
 }
 
 function det(id: string, salt: number): number {
@@ -283,19 +290,57 @@ export default function Home() {
     if (polls.length === 0 || modal) return
     const params = new URLSearchParams(window.location.search)
     const pollIdFromUrl = params.get('poll')
+      ?? window.location.pathname.match(/^\/p\/([^/]+)/)?.[1]
     if (!pollIdFromUrl) return
     const poll = polls.find(p => p.id === pollIdFromUrl)
     if (!poll) return
     const { colorA, colorB } = assignPalette(poll.id)
     openModal(poll, colorA, colorB)
     // Strip the query so refresh doesn't re-open
-    window.history.replaceState({}, '', window.location.pathname)
+    window.history.replaceState({}, '', '/')
     // openModal is stable enough — disable lint warning
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [polls])
 
   // Sort mode + visible cap (12 max planets to keep view breathable)
   const MAX_PLANETS = 12
+
+  // Measure where the hero block really ends, so planets get all the space below it
+  const heroRef = useRef<HTMLDivElement | null>(null)
+  const [heroMeasured, setHeroMeasured] = useState<number | null>(null)
+  useEffect(() => {
+    const el = heroRef.current
+    if (!el) return
+    const measure = () => setHeroMeasured(Math.round(el.offsetTop + el.offsetHeight))
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [loading, vw, vh])
+  const heroBottom = heroMeasured != null
+    ? heroMeasured + 14
+    : Math.max(72, vh * 0.10) + (vw < 480 ? 360 : 300)
+
+  // The box planets live in, the fixed ASK orb inside it, and how many planets fit
+  const arena = useMemo(() => {
+    const small = vw < 480
+    const padX = small ? 14 : 28
+    const left = padX
+    const right = vw - padX
+    const top = heroBottom
+    const bottom = vh - (small ? 36 : 28)
+    const W = Math.max(1, right - left)
+    const H = Math.max(1, bottom - top)
+    // Tucked into the top-left corner so no planet can get wedged behind it
+    const askX = left + ASK_R + 4
+    const askY = top + ASK_R + ASK_AMP
+    const density = small ? 0.42 : 0.5
+    const area = Math.max(1, W * H - Math.PI * (ASK_R + 20) ** 2)
+    const fit = Math.floor((density * area) / (Math.PI * MIN_READABLE_R ** 2))
+    const maxPlanets = Math.max(1, Math.min(MAX_PLANETS, fit))
+    return { left, right, top, bottom, W, H, askX, askY, density, area, maxPlanets }
+  }, [vw, vh, heroBottom])
+
   const visiblePolls = useMemo(() => {
     if (polls.length === 0) return polls
     const scored = polls.map(p => {
@@ -311,62 +356,72 @@ export default function Home() {
     if (sortMode === 'new') sorted = [...scored].sort((a, b) => b.newest - a.newest)
     else if (sortMode === 'top') sorted = [...scored].sort((a, b) => b.top - a.top)
     else sorted = [...scored].sort((a, b) => b.trending - a.trending)
-    return sorted.slice(0, MAX_PLANETS).map(s => s.poll)
-  }, [polls, sortMode])
+    return sorted.slice(0, arena.maxPlanets).map(s => s.poll)
+  }, [polls, sortMode, arena.maxPlanets])
 
   const planets = useMemo(() => {
     const n = visiblePolls.length
     if (n === 0) return []
+    const { left, right, top, bottom, W, H, askX, askY, density, area } = arena
 
-    // Large planet radii — fill the screen like the reference design
+    // Size by votes, then shrink together so every planet fits without overlapping
     const minR = vw < 480 ? 90  : vw < 768 ? 115 : 140
     const maxR = vw < 480 ? 135 : vw < 768 ? 170 : 210
-    const radii = visiblePolls.map(p =>
-      Math.min(minR + Math.sqrt(p.voteCount) * 4, maxR)
-    )
+    const base = visiblePolls.map(p => Math.min(minR + Math.sqrt(p.voteCount) * 4, maxR))
+    const meanBase = base.reduce((s, r) => s + r, 0) / n
+    const rFit = Math.sqrt((density * area) / (n * Math.PI))
+    const rCap = Math.max(40, Math.min(W / 2, H / 2.32) - 4)
+    const scale = Math.min(1, rFit / meanBase)
+    const radii = base.map(r => Math.min(r * scale, rCap))
+    const amps = visiblePolls.map((p, i) => Math.round(radii[i] * (0.09 + det(p.id, 99) * 0.07)))
 
-    // Hero text ends roughly here — mobile needs more room (text wraps more + chips)
-    const heroBottom = Math.max(72, vh * 0.10) + (vw < 480 ? 360 : 300)
-
-    // Initial x: spread evenly across full width, outermost planets bleed off edges
-    const positions: { x: number; y: number }[] = visiblePolls.map((poll, i) => {
-      const r = radii[i]
-      const s1 = det(poll.id, 11)
-      const s2 = det(poll.id, 22)
-
-      const t = n === 1 ? 0.5 : i / (n - 1)
-      const xLeft  = n <= 2 ? r * 0.5 : -r * 0.1
-      const xRight = n <= 2 ? vw - r * 0.5 : vw + r * 0.1
-      const x = xLeft + t * (xRight - xLeft) + (s1 - 0.5) * r * 0.4
-
-      // Two staggered rows; keep within viewport vertically
-      const row = i % 2
-      const yRow = heroBottom + r + row * r * 0.55 + (s2 - 0.5) * r * 0.2
-      const y = Math.min(yRow, vh - r * 0.45)
-
-      return { x, y }
+    // Start on a loose grid across the arena…
+    const meanR = radii.reduce((s, r) => s + r, 0) / n
+    const cols = Math.max(1, Math.min(n, Math.floor(W / (meanR * 2 + MIN_GAP))))
+    const rows = Math.ceil(n / cols)
+    const positions = visiblePolls.map((poll, i) => {
+      const col = i % cols, row = Math.floor(i / cols)
+      const inRow = row === rows - 1 ? n - row * cols : cols
+      return {
+        x: left + (W * (col + 0.5)) / inRow + (det(poll.id, 11) - 0.5) * radii[i] * 0.3,
+        y: top + (H * (row + 0.5)) / rows + (det(poll.id, 22) - 0.5) * radii[i] * 0.3,
+      }
     })
 
-    // Collision avoidance — push overlapping planets apart
-    for (let iter = 0; iter < 40; iter++) {
+    // …then push planets off each other, off the ASK orb, and back inside the walls
+    const clamp = (i: number) => {
+      const r = radii[i], a = amps[i]
+      positions[i].x = Math.min(Math.max(positions[i].x, left + r), Math.max(left + r, right - r))
+      positions[i].y = Math.min(Math.max(positions[i].y, top + a + r), Math.max(top + a + r, bottom - a - r))
+    }
+    for (let i = 0; i < n; i++) clamp(i)
+    for (let iter = 0; iter < 300; iter++) {
       let moved = false
       for (let i = 0; i < n; i++) {
         for (let j = i + 1; j < n; j++) {
           const dx = positions[j].x - positions[i].x
           const dy = positions[j].y - positions[i].y
           const dist = Math.hypot(dx, dy) || 0.001
-          const need = radii[i] + radii[j] + MIN_GAP
+          const need = radii[i] + radii[j] + pairGap(amps[i], amps[j])
           if (dist < need) {
             const over = (need - dist) / 2
             const nx = dx / dist, ny = dy / dist
-            positions[i].x -= nx * over * 0.7
-            positions[j].x += nx * over * 0.7
-            positions[i].y -= ny * over * 0.3
-            positions[j].y += ny * over * 0.3
+            positions[i].x -= nx * over; positions[i].y -= ny * over
+            positions[j].x += nx * over; positions[j].y += ny * over
             moved = true
           }
         }
+        const dx = positions[i].x - askX
+        const dy = positions[i].y - askY
+        const dist = Math.hypot(dx, dy) || 0.001
+        const need = radii[i] + ASK_R + pairGap(amps[i], ASK_AMP)
+        if (dist < need) {
+          positions[i].x += (dx / dist) * (need - dist)
+          positions[i].y += (dy / dist) * (need - dist)
+          moved = true
+        }
       }
+      for (let i = 0; i < n; i++) clamp(i)
       if (!moved) break
     }
 
@@ -376,72 +431,100 @@ export default function Home() {
       const seed = det(poll.id, 99)
       const floatDur  = 2.8 + seed * 2.8   // 2.8s – 5.6s, each planet different
       const floatDelay = -(seed * floatDur)
-      const amp = 15 + Math.round(seed * 13) // 15–28px — lively independent float
-
-      return { poll, r, x: positions[i].x, y: positions[i].y, colorA, colorB, floatDur, floatDelay, amp }
+      return { poll, r, x: positions[i].x, y: positions[i].y, colorA, colorB, floatDur, floatDelay, amp: amps[i] }
     })
-  }, [visiblePolls, vw, vh])
+  }, [visiblePolls, vw, arena])
 
-  const askPos = useMemo(() => {
-    const fallbackX = vw * 0.5
-    const fallbackY = vh * 0.75
-    if (planets.length === 0) return { x: fallbackX, y: fallbackY }
-
-    // Find a gap inside the planet cluster
-    const midX = planets.reduce((s, p) => s + p.x, 0) / planets.length
-    const midY = planets.reduce((s, p) => s + p.y, 0) / planets.length
-    for (let dist = 0; dist <= 500; dist += 18) {
-      for (let a = 0; a < Math.PI * 2; a += Math.PI / 8) {
-        const ax = midX + Math.cos(a) * dist
-        const ay = midY + Math.sin(a) * dist
-        if (planets.every(p => Math.hypot(ax - p.x, ay - p.y) >= ASK_R + p.r + 20))
-          return { x: ax, y: ay }
-      }
-    }
-    const maxY = Math.max(...planets.map(p => p.y + p.r))
-    return { x: midX, y: maxY + 24 + ASK_R }
-  }, [planets, vw, vh])
-
-  // Physics bounce animation — declared after planets/askPos useMemos
+  // Physics drift — planets bounce off the walls, the ASK orb and each other
   const containerRefs = useRef<(HTMLDivElement | null)[]>([])
-  const physicsRef = useRef<{ x: number; y: number; vx: number; vy: number; spd: number }[]>([])
+  const physicsRef = useRef<{ id: string; x: number; y: number; vx: number; vy: number; spd: number }[]>([])
   const rafRef = useRef<number | null>(null)
   const hoveredIdxRef = useRef<number | null>(null)
 
   useEffect(() => {
     if (planets.length === 0) return
-    const heroBottom = Math.max(72, vh * 0.10) + (vw < 480 ? 360 : 300)
-    const pad = 28
+    const { left, right, top, bottom, askX, askY } = arena
 
+    // Keep a planet where it is when the list refreshes (e.g. a live vote arrives)
+    const prev = new Map(physicsRef.current.map(s => [s.id, s]))
     physicsRef.current = planets.map(p => {
       const angle = det(p.poll.id, 55) * Math.PI * 2
       const spd = 0.5 + det(p.poll.id, 66) * 0.65
-      return { x: p.x, y: p.y, vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd, spd }
+      const old = prev.get(p.poll.id)
+      return old
+        ? { ...old, spd }
+        : { id: p.poll.id, x: p.x, y: p.y, vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd, spd }
     })
 
+    const walls = (pos: { x: number; y: number; vx: number; vy: number }, r: number, amp: number) => {
+      if (pos.x - r < left)         { pos.x = left + r;         pos.vx =  Math.abs(pos.vx) }
+      if (pos.x + r > right)        { pos.x = right - r;        pos.vx = -Math.abs(pos.vx) }
+      if (pos.y - r < top + amp)    { pos.y = top + amp + r;    pos.vy =  Math.abs(pos.vy) }
+      if (pos.y + r > bottom - amp) { pos.y = bottom - amp - r; pos.vy = -Math.abs(pos.vy) }
+    }
+
     const tick = () => {
-      physicsRef.current.forEach((pos, i) => {
-        if (i === hoveredIdxRef.current) return
+      const state = physicsRef.current
+      const hovered = hoveredIdxRef.current
+
+      // 1. Drift
+      state.forEach((pos, i) => {
+        if (i === hovered) return
         const planet = planets[i]
         if (!planet) return
-        const { r, amp } = planet
-
         pos.vx += (Math.random() - 0.5) * 0.018
         pos.vy += (Math.random() - 0.5) * 0.018
         const s = Math.hypot(pos.vx, pos.vy) || 0.001
         if (s > pos.spd * 2.0) { pos.vx *= pos.spd * 2.0 / s; pos.vy *= pos.spd * 2.0 / s }
         if (s < pos.spd * 0.3) { pos.vx *= pos.spd * 0.3 / s; pos.vy *= pos.spd * 0.3 / s }
-
         pos.x += pos.vx
         pos.y += pos.vy
+        walls(pos, planet.r, planet.amp)
+      })
 
-        if (pos.x - r < pad)              { pos.x = pad + r;              pos.vx =  Math.abs(pos.vx) }
-        if (pos.x + r > vw - pad)         { pos.x = vw - pad - r;         pos.vx = -Math.abs(pos.vx) }
-        if (pos.y - r < heroBottom + amp) { pos.y = heroBottom + amp + r;  pos.vy =  Math.abs(pos.vy) }
-        if (pos.y + r > vh - pad - amp)   { pos.y = vh - pad - amp - r;    pos.vy = -Math.abs(pos.vy) }
+      // 2. Planet ↔ planet: separate and swap the velocity along the line between them
+      for (let i = 0; i < state.length; i++) {
+        for (let j = i + 1; j < state.length; j++) {
+          const a = state[i], b = state[j]
+          const pa = planets[i], pb = planets[j]
+          if (!pa || !pb) continue
+          const dx = b.x - a.x, dy = b.y - a.y
+          const dist = Math.hypot(dx, dy) || 0.001
+          const need = pa.r + pb.r + pairGap(pa.amp, pb.amp)
+          if (dist >= need) continue
+          const nx = dx / dist, ny = dy / dist
+          const over = need - dist
+          const wa = i === hovered ? 0 : j === hovered ? 1 : 0.5   // a hovered planet stays put
+          const wb = 1 - wa
+          a.x -= nx * over * wa; a.y -= ny * over * wa
+          b.x += nx * over * wb; b.y += ny * over * wb
+          const rel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny
+          if (rel < 0) {
+            if (i === hovered)      { const vn = b.vx * nx + b.vy * ny; b.vx -= 2 * vn * nx; b.vy -= 2 * vn * ny }
+            else if (j === hovered) { const vn = a.vx * nx + a.vy * ny; a.vx -= 2 * vn * nx; a.vy -= 2 * vn * ny }
+            else { a.vx += rel * nx; a.vy += rel * ny; b.vx -= rel * nx; b.vy -= rel * ny }
+          }
+        }
+      }
 
+      // 3. Planet ↔ ASK orb (fixed), walls again, then paint
+      state.forEach((pos, i) => {
+        const planet = planets[i]
+        if (!planet) return
+        if (i !== hovered) {
+          const dx = pos.x - askX, dy = pos.y - askY
+          const dist = Math.hypot(dx, dy) || 0.001
+          const need = planet.r + ASK_R + pairGap(planet.amp, ASK_AMP)
+          if (dist < need) {
+            const nx = dx / dist, ny = dy / dist
+            pos.x += nx * (need - dist); pos.y += ny * (need - dist)
+            const vn = pos.vx * nx + pos.vy * ny
+            if (vn < 0) { pos.vx -= 2 * vn * nx; pos.vy -= 2 * vn * ny }
+          }
+          walls(pos, planet.r, planet.amp)
+        }
         const el = containerRefs.current[i]
-        if (el) el.style.transform = `translate(${pos.x - r}px, ${pos.y - r}px)`
+        if (el) el.style.transform = `translate(${pos.x - planet.r}px, ${pos.y - planet.r}px)`
       })
       rafRef.current = requestAnimationFrame(tick)
     }
@@ -449,7 +532,7 @@ export default function Home() {
     if (rafRef.current) cancelAnimationFrame(rafRef.current)
     rafRef.current = requestAnimationFrame(tick)
     return () => { if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = null } }
-  }, [planets, vw, vh])
+  }, [planets, arena])
 
   const totalVotes = polls.reduce((s, p) => s + p.voteCount, 0)
   const trendingId = useMemo(() => trendingPollId(polls), [polls])
@@ -801,7 +884,7 @@ export default function Home() {
 
       {/* Hero text */}
       {!loading && (
-        <div style={{
+        <div ref={heroRef} style={{
           position: 'absolute', top: 'max(72px, 10%)', left: 0, right: 0,
           display: 'flex', flexDirection: 'column', alignItems: 'center',
           gap: 8, padding: '0 24px', pointerEvents: 'none', zIndex: 10,
@@ -887,7 +970,7 @@ export default function Home() {
                 textUnderlineOffset: 4, opacity: 0.85,
               }}
             >
-              {polls.length > MAX_PLANETS
+              {polls.length > arena.maxPlanets
                 ? `Browse all ${polls.length} polls`
                 : `Search & browse polls`}
               <span style={{ fontSize: 13 }}>→</span>
@@ -1050,7 +1133,7 @@ export default function Home() {
                     boxShadow: `0 0 70px ${colorA}33, 0 0 120px ${colorB}22, 0 8px 32px ${colorA}66, inset 0 -10px 24px rgba(0,0,0,0.18)`,
                     display: 'flex', flexDirection: 'column',
                     alignItems: 'center', justifyContent: 'center',
-                    textAlign: 'center', padding: 14,
+                    textAlign: 'center', padding: r < 80 ? 8 : 14,
                     ['--amp' as string]: String(amp),
                     animation: `planetFloat ${floatDur}s ease-in-out ${floatDelay}s infinite`,
                     transition: 'box-shadow 0.3s ease',
@@ -1061,7 +1144,7 @@ export default function Home() {
                 >
                   <span style={{
                     color: '#fff', fontWeight: 700,
-                    fontSize: r > 160 ? 16 : r > 130 ? 15 : r > 100 ? 14 : 13,
+                    fontSize: r > 160 ? 16 : r > 130 ? 15 : r > 100 ? 14 : r > 72 ? 13 : 12,
                     lineHeight: 1.35, textShadow: '0 1px 10px rgba(0,0,0,0.4)',
                     display: '-webkit-box', WebkitLineClamp: 4,
                     WebkitBoxOrient: 'vertical', overflow: 'hidden',
@@ -1077,7 +1160,7 @@ export default function Home() {
                       letterSpacing: '0.04em',
                       textShadow: '0 1px 6px rgba(0,0,0,0.3)',
                     }}>
-                      {formatVotes(poll.voteCount)} votes
+                      {formatVotes(poll.voteCount)} {poll.voteCount === 1 ? 'vote' : 'votes'}
                     </span>
                   )}
                 </button>
@@ -1095,7 +1178,7 @@ export default function Home() {
                 aria-label="Ask the world a question"
                 style={{
                   position: 'absolute',
-                  left: askPos.x - ASK_R, top: askPos.y - ASK_R,
+                  left: arena.askX - ASK_R, top: arena.askY - ASK_R,
                   width: ASK_R * 2, height: ASK_R * 2,
                   borderRadius: '50%', border: 'none',
                   background: 'radial-gradient(circle at 32% 28%, rgba(255,255,255,0.55) 0%, rgba(220,240,255,0.22) 45%, rgba(180,220,255,0.08) 100%)',
@@ -1103,7 +1186,7 @@ export default function Home() {
                   WebkitBackdropFilter: 'blur(12px)',
                   boxShadow: '0 4px 28px rgba(180,220,255,0.35), inset 0 1px 2px rgba(255,255,255,0.6)',
                   cursor: 'pointer', padding: 0,
-                  ['--amp' as string]: '14',
+                  ['--amp' as string]: String(ASK_AMP),
                   animation: 'planetFloat 4.8s ease-in-out -1.4s infinite',
                   zIndex: 6,
                 }}
@@ -1758,11 +1841,12 @@ export default function Home() {
         <div style={{
           position: 'fixed', bottom: 20, left: 0, right: 0,
           display: 'flex', justifyContent: 'center',
-          pointerEvents: 'none', zIndex: 100,
+          pointerEvents: 'none', zIndex: 100, padding: '0 12px',
         }}>
           <p style={{
-            fontSize: 11, fontWeight: 600, letterSpacing: '0.1em',
-            color: subColor, textTransform: 'uppercase', margin: 0,
+            fontSize: vw < 480 ? 9.5 : 11, fontWeight: 600,
+            letterSpacing: vw < 480 ? '0.05em' : '0.1em',
+            color: subColor, textTransform: 'uppercase', margin: 0, textAlign: 'center',
           }}>
             {t(ch, 'home.stats')
               .replace('{n}', String(polls.length))
