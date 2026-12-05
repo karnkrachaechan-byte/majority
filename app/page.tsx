@@ -1950,7 +1950,7 @@ export default function Home() {
                       </div>
 
                       <p style={{ color: 'rgba(255,255,255,0.5)', fontSize: 12, margin: 0, textAlign: 'center' }}>
-                        {totals.total.toLocaleString()} votes · closing in {countdown}s
+                        {totals.total.toLocaleString()} {totals.total === 1 ? 'vote' : 'votes'} · closing in {countdown}s
                       </p>
                       <button
                         onClick={async () => {
