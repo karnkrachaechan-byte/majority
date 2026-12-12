@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase-admin'
-import { CHANNELS } from '@/lib/channels'
+import { CHANNELS, CHANNELS_ENABLED } from '@/lib/channels'
 import { getIP, isValidFingerprint } from '@/lib/server-utils'
 
 // Instant "settle an argument" poll: a question, two sides, a link back.
@@ -26,7 +26,7 @@ export async function POST(req: NextRequest) {
     const option1 = clean(body.option1, MAX_OPTION)
     const option2 = clean(body.option2, MAX_OPTION)
     const fingerprint = isValidFingerprint(body.fingerprint) ? body.fingerprint : null
-    const channel = CHANNELS.some(c => c.id === body.channel) ? body.channel : 'global'
+    const channel = CHANNELS_ENABLED && CHANNELS.some(c => c.id === body.channel) ? body.channel : 'global'
     const ip = getIP(req)
 
     if (question.length < 5 || !option1 || !option2) {

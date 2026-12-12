@@ -7,7 +7,7 @@ import { supabase } from '@/lib/supabase'
 import { assignPalette } from '@/lib/theme'
 import { useDayNight, setDayNightOverride } from '@/components/cosmos/useDayNight'
 import { useViewport, useMouseParallax } from '@/components/cosmos/useOrbit'
-import { getChannel, CHANNELS } from '@/lib/channels'
+import { getChannel, CHANNELS, CHANNELS_ENABLED } from '@/lib/channels'
 import { t } from '@/lib/i18n'
 import { DemographicRings } from '@/components/cosmos/DemographicRings'
 
@@ -231,7 +231,7 @@ export default function Home() {
 
   useEffect(() => {
     const saved = localStorage.getItem('majority_channel')
-    setChannel(saved || 'global')
+    setChannel(CHANNELS_ENABLED ? (saved || 'global') : 'global')
   }, [])
 
   function handleChannelSelect(id: string) {
@@ -1065,7 +1065,7 @@ export default function Home() {
           <h1 style={{ fontSize: vw < 480 ? 20 : 26, fontWeight: 700, color: textColor, margin: 0, fontFamily: serif }}>Majority</h1>
         </div>
         <div style={{ display: 'flex', gap: vw < 480 ? 6 : 10, alignItems: 'center', pointerEvents: 'auto' }}>
-          {channel && (
+          {channel && CHANNELS_ENABLED && (
             <div style={{ position: 'relative' }}>
               <button
                 onClick={() => setShowChannelDropdown(v => !v)}

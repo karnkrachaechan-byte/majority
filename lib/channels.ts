@@ -6,6 +6,10 @@ export interface Channel {
   countries: string[]
 }
 
+// Country channels are switched off for now: everyone is in Global, in English.
+// Set to true to bring back the channel picker and country detection.
+export const CHANNELS_ENABLED = false
+
 export const CHANNELS: Channel[] = [
   { id: 'global', name: 'Global',    flag: '🌍', language: 'English',          countries: [] },
   { id: 'th',     name: 'Thailand',  flag: '🇹🇭', language: 'ภาษาไทย',          countries: ['TH'] },
@@ -20,7 +24,7 @@ export const CHANNELS: Channel[] = [
 ]
 
 export function detectChannel(countryCode: string): string {
-  if (!countryCode) return 'global'
+  if (!CHANNELS_ENABLED || !countryCode) return 'global'
   const ch = CHANNELS.find(c => c.countries.includes(countryCode))
   return ch?.id ?? 'global'
 }

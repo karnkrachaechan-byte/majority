@@ -12,6 +12,7 @@ import { useViewport } from '@/components/cosmos/useOrbit'
 import { DaySky } from '@/components/cosmos/DaySky'
 import { NightSky } from '@/components/cosmos/NightSky'
 import { t } from '@/lib/i18n'
+import { CHANNELS_ENABLED } from '@/lib/channels'
 
 export default function AskPage() {
   const router = useRouter()
@@ -31,6 +32,7 @@ export default function AskPage() {
   useEffect(() => {
     // A blocked fingerprint script must not stop someone asking; the server also limits by network
     FingerprintJS.load().then(fp => fp.get()).then(r => setFingerprint(r.visitorId)).catch(() => {})
+    if (!CHANNELS_ENABLED) return   // everyone is in Global for now
     const saved = localStorage.getItem('majority_channel')
     if (saved) { Promise.resolve().then(() => setLang(saved)); return }
     fetch('/api/detect-channel')
