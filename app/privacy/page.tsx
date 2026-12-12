@@ -82,7 +82,7 @@ export default function PrivacyPage() {
               </Section>
 
               <Section title="What we collect from poll creators">
-                If you create a poll, we also collect your <strong>email address</strong>. This is used solely to verify poll ownership and send you a verification link. Your email is never sold or shared with third parties.
+                If you ask a question, we store the question and its two sides, plus an anonymous <strong>device identifier</strong> and your <strong>network (IP) address</strong>, which we use only to limit spam. You don&apos;t need to give an email address. A new question can be reached through its link only; once enough people have voted it also appears on the home page.
               </Section>
 
               <Section title="What we collect from AI agents">

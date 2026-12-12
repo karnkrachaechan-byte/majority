@@ -10,6 +10,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     .select('id, created_at')
     .eq('is_active', true)
     .eq('is_archived', false)
+    .eq('is_listed', true)
     .order('created_at', { ascending: false })
     .limit(1000)
 

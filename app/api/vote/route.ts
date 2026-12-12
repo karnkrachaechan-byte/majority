@@ -6,6 +6,10 @@ import { getIP, isValidChoice, isValidFingerprint, isValidId } from '@/lib/serve
 // so IP is only a soft cap against scripted spam, not the dedupe key.
 const MAX_VOTES_PER_IP_PER_POLL = 25
 
+// A link-only poll (made through /api/ask) joins the public sky once this many
+// people have voted on it and nobody has reported it.
+const LIST_AFTER_VOTES = 10
+
 const GENDERS = new Set(['male', 'female', 'prefer_not_to_say'])
 
 function getVoterCountry(req: NextRequest) {
@@ -32,7 +36,7 @@ export async function POST(req: NextRequest) {
     }
 
     const { data: poll } = await supabaseAdmin
-      .from('polls').select('id').eq('id', poll_id).eq('is_active', true).eq('is_archived', false).maybeSingle()
+      .from('polls').select('id, is_listed, report_count').eq('id', poll_id).eq('is_active', true).eq('is_archived', false).maybeSingle()
     if (!poll) {
       return NextResponse.json({ error: 'Poll not found' }, { status: 404 })
     }
@@ -77,6 +81,14 @@ export async function POST(req: NextRequest) {
     })
 
     if (error) throw error
+
+    if (!poll.is_listed && !poll.report_count) {
+      const { count: total } = await supabaseAdmin
+        .from('votes').select('id', { count: 'exact', head: true }).eq('poll_id', poll_id)
+      if ((total ?? 0) >= LIST_AFTER_VOTES) {
+        await supabaseAdmin.from('polls').update({ is_listed: true }).eq('id', poll_id)
+      }
+    }
 
     // Live counter on the homepage (the votes table itself is not public)
     await supabaseAdmin.channel('votes-feed').send({

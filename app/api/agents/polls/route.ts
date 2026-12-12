@@ -17,6 +17,7 @@ export async function GET(req: NextRequest) {
     .select('id, question, option_1, option_2, channel, created_at', { count: 'exact' })
     .eq('is_active', true)
     .eq('is_archived', false)
+    .eq('is_listed', true)
     .order('created_at', { ascending: false })
     .range(offset, offset + limit - 1)
 

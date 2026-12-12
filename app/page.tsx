@@ -66,6 +66,7 @@ interface ModalState {
   totals?: { a: number; b: number; total: number }
   voteId?: string
   breakdown?: Breakdown
+  viaLink?: boolean   // opened from a shared link: age/gender can be skipped, result stays open
 }
 
 function formatVotes(n: number): string {
@@ -257,6 +258,7 @@ export default function Home() {
         .select('id, question, option_1, option_2, created_at')
         .eq('is_active', true)
         .eq('is_archived', false)
+        .eq('is_listed', true)   // link-only questions join the sky after enough votes
         .order('created_at', { ascending: false })
 
       if (channel !== 'global') {
@@ -310,22 +312,40 @@ export default function Home() {
     return () => { supabase.removeChannel(sub) }
   }, [polls.length])
 
-  // Auto-open poll modal when arriving via shared URL ?poll=ID
+  // Auto-open the poll when arriving via a shared link (/p/ID or ?poll=ID).
+  // A link-only question isn't in `polls`, so it is fetched by itself.
+  const linkHandledRef = useRef(false)
   useEffect(() => {
-    if (polls.length === 0 || modal) return
+    if (loading || modal || linkHandledRef.current) return
     const params = new URLSearchParams(window.location.search)
     const pollIdFromUrl = params.get('poll')
       ?? window.location.pathname.match(/^\/p\/([^/]+)/)?.[1]
     if (!pollIdFromUrl) return
-    const poll = polls.find(p => p.id === pollIdFromUrl)
-    if (!poll) return
-    const { colorA, colorB } = assignPalette(poll.id)
-    openModal(poll, colorA, colorB)
-    // Strip the query so refresh doesn't re-open
+    linkHandledRef.current = true
+    // Strip the address so a refresh doesn't re-open it
     window.history.replaceState({}, '', '/')
+    const open = (poll: PollData) => {
+      const { colorA, colorB } = assignPalette(poll.id)
+      openModal(poll, colorA, colorB, false, true)
+    }
+    const listed = polls.find(p => p.id === pollIdFromUrl)
+    if (listed) { open(listed); return }
+    if (!/^[0-9a-f-]{36}$/i.test(pollIdFromUrl)) return
+    ;(async () => {
+      const { data: p } = await supabase
+        .from('polls')
+        .select('id, question, option_1, option_2, created_at')
+        .eq('id', pollIdFromUrl).eq('is_active', true).eq('is_archived', false)
+        .maybeSingle()
+      if (!p) return
+      const { data: votes } = await supabase.from('votes').select('choice').eq('poll_id', p.id)
+      const a = votes?.filter(v => v.choice === 1).length ?? 0
+      const b = votes?.filter(v => v.choice === 2).length ?? 0
+      open({ ...p, voteCount: a + b, totals: { a, b, total: a + b } })
+    })()
     // openModal is stable enough — disable lint warning
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [polls])
+  }, [polls, loading])
 
   // Sort mode + visible cap (12 max planets to keep view breathable)
   const MAX_PLANETS = 12
@@ -755,7 +775,9 @@ export default function Home() {
   const trendingId = useMemo(() => trendingPollId(polls), [polls])
   const ch = channel || 'global'
 
+  const stayOpenRef = useRef(false)   // true while the open poll came from a shared link
   function startCountdown() {
+    if (stayOpenRef.current) return   // the verdict is the destination — don't close it
     if (countdownRef.current) clearInterval(countdownRef.current)
     setCountdown(25)
     let remaining = 25
@@ -776,8 +798,9 @@ export default function Home() {
     setModal(null)
   }
 
-  async function openModal(poll: PollData, colorA: string, colorB: string, replace = false) {
+  async function openModal(poll: PollData, colorA: string, colorB: string, replace = false, viaLink = false) {
     if (modal && !replace) return
+    stayOpenRef.current = viaLink
     if (countdownRef.current) { clearInterval(countdownRef.current); countdownRef.current = null }
     setVoteError('')
     setShareCopied(false)
@@ -793,7 +816,7 @@ export default function Home() {
         // DB was cleared — stale localStorage, let them vote again
         localStorage.removeItem(`voted_${poll.id}`)
       } else {
-        setModal({ poll, colorA, colorB, phase: 'result', voted: choice, totals: poll.totals })
+        setModal({ poll, colorA, colorB, phase: 'result', voted: choice, totals: poll.totals, viaLink })
         startCountdown()
         // Lazy-load breakdown
         fetchBreakdown(poll.id).then(breakdown => {
@@ -802,7 +825,7 @@ export default function Home() {
         return
       }
     }
-    setModal({ poll, colorA, colorB, phase: 'expanding' })
+    setModal({ poll, colorA, colorB, phase: 'expanding', viaLink })
     setTimeout(() => setModal(prev => prev ? { ...prev, phase: 'choosing' } : null), 750)
   }
 
@@ -928,6 +951,34 @@ export default function Home() {
     setModal(prev => prev ? { ...prev, phase: 'result', breakdown } : null)
     setDemoSubmitting(false)
     startCountdown()
+  }
+
+  // Shared-link voters may skip age and gender: the vote is already counted
+  async function skipDemographic() {
+    if (!modal || demoSubmitting) return
+    setDemoError(''); setDemoSubmitting(true)
+    localStorage.setItem(`voted_${modal.poll.id}`, JSON.stringify({ choice: modal.voted, ts: Date.now() }))
+    const breakdown = await fetchBreakdown(modal.poll.id)
+    setModal(prev => prev ? { ...prev, phase: 'result', breakdown } : null)
+    setDemoSubmitting(false)
+    startCountdown()
+  }
+
+  // Copy the verdict as a sentence with the link, to paste back into the chat
+  const [resultCopied, setResultCopied] = useState(false)
+  async function handleShareResult(verdict: string) {
+    if (!modal) return
+    const text = `${modal.poll.question} ${verdict} ${window.location.origin}/p/${modal.poll.id}`
+    try {
+      await navigator.clipboard.writeText(text)
+    } catch {
+      const ta = document.createElement('textarea')
+      ta.value = text; document.body.appendChild(ta)
+      ta.select(); document.execCommand('copy')
+      document.body.removeChild(ta)
+    }
+    setResultCopied(true)
+    setTimeout(() => setResultCopied(false), 2500)
   }
 
   const serif = '"Cormorant Garamond", Georgia, "Times New Roman", serif'
@@ -1154,6 +1205,22 @@ export default function Home() {
               {t(ch, 'home.subtext')}
             </p>
           )}
+
+          {/* The reason this site exists: settle an argument */}
+          <button
+            onClick={() => router.push('/create')}
+            style={{
+              pointerEvents: 'auto', marginTop: vw < 480 ? 2 : 8,
+              background: day ? 'rgba(42,26,94,0.92)' : 'rgba(245,240,232,0.94)',
+              color: day ? '#fff' : '#1a0e3a', border: 'none',
+              borderRadius: 100, padding: vw < 480 ? '9px 16px' : '11px 22px',
+              fontSize: vw < 480 ? 13 : 14, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit',
+              whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
+              boxShadow: day ? '0 8px 24px rgba(42,26,94,0.22)' : '0 8px 24px rgba(0,0,0,0.35)',
+            }}
+          >
+            {t(ch, vw < 480 ? 'home.argue.short' : 'home.argue')} →
+          </button>
 
           {/* Sort filter chips */}
           {polls.length > 0 && (
@@ -1591,6 +1658,11 @@ export default function Home() {
           : rawTotals
         const pctA = totals.total > 0 ? Math.round(totals.a / totals.total * 100) : 50
         const pctB = totals.total > 0 ? 100 - pctA : 50
+        // The verdict, always with the vote count so a small sample can't pass for "the world"
+        const voteWord = totals.total === 1 ? 'vote' : 'votes'
+        const verdict = totals.a === totals.b
+          ? `${t(ch, 'result.tie')} (${totals.total.toLocaleString()} ${voteWord}).`
+          : `${t(ch, 'result.majority')} ${totals.a > totals.b ? modal.poll.option_1 : modal.poll.option_2} (${Math.max(pctA, pctB)}% · ${totals.total.toLocaleString()} ${voteWord}).`
         const mid = mixHex(modal.colorA, modal.colorB)
         return (
           <div
@@ -1766,6 +1838,19 @@ export default function Home() {
                     >
                       {demoSubmitting ? 'Loading…' : 'Confirm & see results →'}
                     </button>
+                    {modal.viaLink && (
+                      <button
+                        onClick={skipDemographic} disabled={demoSubmitting}
+                        style={{
+                          display: 'block', width: '100%', marginTop: 12, padding: '8px',
+                          background: 'none', border: 'none', cursor: 'pointer', fontFamily: 'inherit',
+                          fontSize: 13, fontWeight: 600,
+                          color: isDark ? 'rgba(200,190,240,0.8)' : 'rgba(42,26,94,0.6)',
+                        }}
+                      >
+                        {t(ch, 'demo.skip')}
+                      </button>
+                    )}
                   </div>
                 )
               })()}
@@ -1780,6 +1865,14 @@ export default function Home() {
                   }}>
                     {modal.poll.question}
                   </p>
+                  {modal.phase === 'result' && (
+                    <p style={{
+                      color: 'rgba(255,255,255,0.82)', fontSize: 13, fontWeight: 600,
+                      textAlign: 'center', maxWidth: size, margin: '-4px 0 0', lineHeight: 1.4,
+                    }}>
+                      {verdict}
+                    </p>
+                  )}
 
                   <div style={{
                     width: size, height: size, borderRadius: '50%',
@@ -1976,10 +2069,23 @@ export default function Home() {
                         >
                           {shareCopied ? '✓ Link copied' : '↗ Share this poll'}
                         </button>
+                        <button
+                          onClick={() => handleShareResult(verdict)}
+                          style={{
+                            background: 'rgba(255,255,255,0.12)',
+                            border: '1px solid rgba(255,255,255,0.2)',
+                            color: '#fff', fontSize: 13, fontWeight: 600,
+                            padding: '10px 22px', borderRadius: 100,
+                            cursor: 'pointer', backdropFilter: 'blur(10px)',
+                            transition: 'background 0.2s',
+                          }}
+                        >
+                          {resultCopied ? `✓ ${t(ch, 'result.copied')}` : t(ch, 'result.share')}
+                        </button>
                       </div>
 
                       <p style={{ color: 'rgba(255,255,255,0.5)', fontSize: 12, margin: 0, textAlign: 'center' }}>
-                        {totals.total.toLocaleString()} {totals.total === 1 ? 'vote' : 'votes'} · closing in {countdown}s
+                        {totals.total.toLocaleString()} {voteWord}{modal.viaLink ? '' : ` · closing in ${countdown}s`}
                       </p>
                       <button
                         onClick={async () => {
