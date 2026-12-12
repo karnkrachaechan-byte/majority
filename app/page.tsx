@@ -142,6 +142,10 @@ export default function Home() {
   const [demoAge, setDemoAge] = useState('')
   const [demoGender, setDemoGender] = useState('')
   const [demoError, setDemoError] = useState('')
+  // The side just tapped, while the vote is on its way to the server
+  const [pendingChoice, setPendingChoice] = useState<1 | 2 | null>(null)
+  const pendingRef = useRef(false)   // blocks a second tap before React re-renders
+  const [voteError, setVoteError] = useState('')
   const [demoSubmitting, setDemoSubmitting] = useState(false)
   const [channel, setChannel] = useState<string | null>(null)
   const [showChannelDropdown, setShowChannelDropdown] = useState(false)
@@ -768,12 +772,14 @@ export default function Home() {
 
   function closeModal() {
     if (countdownRef.current) { clearInterval(countdownRef.current); countdownRef.current = null }
+    setVoteError('')
     setModal(null)
   }
 
   async function openModal(poll: PollData, colorA: string, colorB: string, replace = false) {
     if (modal && !replace) return
     if (countdownRef.current) { clearInterval(countdownRef.current); countdownRef.current = null }
+    setVoteError('')
     setShareCopied(false)
     if (showHint) dismissHint()
     const stored = typeof window !== 'undefined' ? localStorage.getItem(`voted_${poll.id}`) : null
@@ -849,47 +855,59 @@ export default function Home() {
   }
 
   async function submitVote(choice: 1 | 2) {
-    if (!modal || modal.phase !== 'choosing') return
+    if (!modal || modal.phase !== 'choosing' || pendingRef.current) return
+    // Show the tap landed straight away: the chosen side lights up while the vote is sent
+    pendingRef.current = true
+    setPendingChoice(choice)
+    setVoteError('')
     // Haptic feedback — subtle tap (supported on mobile)
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
       navigator.vibrate(20)
     }
-    const fp = await ensureFingerprint()
-    if (!fp) return
-    const optimistic = {
-      a: modal.poll.totals.a + (choice === 1 ? 1 : 0),
-      b: modal.poll.totals.b + (choice === 2 ? 1 : 0),
-      total: modal.poll.totals.total + 1,
-    }
-    const res = await fetch('/api/vote', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        poll_id: modal.poll.id,
-        choice,
-        fingerprint: fp,
-      }),
-    })
-    const result = await res.json()
-    if (!res.ok) {
-      // Already voted from another browser/device — show result anyway
-      if (result.error === 'Already voted') {
-        localStorage.setItem(`voted_${modal.poll.id}`, JSON.stringify({ choice, ts: Date.now() }))
-        const breakdown = await fetchBreakdown(modal.poll.id)
-        setModal(prev => prev ? { ...prev, phase: 'result', voted: choice, totals: modal.poll.totals, breakdown } : null)
-        startCountdown()
+    try {
+      const fp = await ensureFingerprint()
+      if (!fp) throw new Error('no fingerprint')
+      const optimistic = {
+        a: modal.poll.totals.a + (choice === 1 ? 1 : 0),
+        b: modal.poll.totals.b + (choice === 2 ? 1 : 0),
+        total: modal.poll.totals.total + 1,
+      }
+      const res = await fetch('/api/vote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          poll_id: modal.poll.id,
+          choice,
+          fingerprint: fp,
+        }),
+      })
+      const result = await res.json()
+      if (!res.ok) {
+        // Already voted from another browser/device — show result anyway
+        if (result.error === 'Already voted') {
+          localStorage.setItem(`voted_${modal.poll.id}`, JSON.stringify({ choice, ts: Date.now() }))
+          const breakdown = await fetchBreakdown(modal.poll.id)
+          setModal(prev => prev ? { ...prev, phase: 'result', voted: choice, totals: modal.poll.totals, breakdown } : null)
+          startCountdown()
+          return
+        }
+        setVoteError(result.error || 'Could not count your vote.')
         return
       }
-      setDemoError(result.error || 'Failed to vote')
-      return
+      // Always show demographic confirm step — prefill if we have saved values
+      const savedDemo = typeof window !== 'undefined' ? localStorage.getItem('majority_demo') : null
+      const parsed = savedDemo ? JSON.parse(savedDemo) : null
+      setDemoAge(parsed?.age != null ? String(parsed.age) : '')
+      setDemoGender(parsed?.gender ?? '')
+      setDemoError('')
+      setModal(prev => prev ? { ...prev, phase: 'demographic', voted: choice, totals: optimistic } : null)
+    } catch {
+      // Offline, blocked script, or the server didn't answer
+      setVoteError('Could not count your vote. Check your connection and tap again.')
+    } finally {
+      pendingRef.current = false
+      setPendingChoice(null)
     }
-    // Always show demographic confirm step — prefill if we have saved values
-    const savedDemo = typeof window !== 'undefined' ? localStorage.getItem('majority_demo') : null
-    const parsed = savedDemo ? JSON.parse(savedDemo) : null
-    setDemoAge(parsed?.age != null ? String(parsed.age) : '')
-    setDemoGender(parsed?.gender ?? '')
-    setDemoError('')
-    setModal(prev => prev ? { ...prev, phase: 'demographic', voted: choice, totals: optimistic } : null)
   }
 
   async function submitDemographic() {
@@ -1771,18 +1789,21 @@ export default function Home() {
                   }}>
                     {/* Option A */}
                     <button
-                      disabled={modal.phase === 'result'}
+                      disabled={modal.phase === 'result' || pendingChoice !== null}
                       onClick={() => submitVote(1)}
                       style={{
                         width: modal.phase === 'result' ? `${pctA}%` : '50%',
                         minWidth: '15%', height: '100%', border: 'none',
                         background: `linear-gradient(160deg, ${modal.colorA}, ${mid})`,
-                        cursor: modal.phase === 'choosing' ? 'pointer' : 'default',
+                        cursor: modal.phase === 'choosing' && !pendingChoice ? 'pointer' : 'default',
                         display: 'flex', flexDirection: 'column',
                         alignItems: 'center', justifyContent: 'center',
                         padding: '0 12px', textAlign: 'center',
-                        transition: 'width 1s cubic-bezier(0.4,0,0.2,1)',
+                        transition: 'width 1s cubic-bezier(0.4,0,0.2,1), filter 0.2s ease, opacity 0.2s ease',
                         overflow: 'hidden',
+                        // While the vote is being sent: the tapped side glows, the other steps back
+                        filter: pendingChoice === 1 ? 'brightness(1.14) saturate(1.1)' : pendingChoice === 2 ? 'saturate(0.55)' : undefined,
+                        opacity: pendingChoice === 2 ? 0.5 : 1,
                       }}
                     >
                       {modal.phase === 'result' && (
@@ -1800,6 +1821,9 @@ export default function Home() {
                       {modal.phase === 'result' && modal.voted === 1 && (
                         <span style={{ color: 'rgba(255,255,255,0.8)', fontSize: 10, marginTop: 5 }}>✓ your vote</span>
                       )}
+                      {pendingChoice === 1 && (
+                        <span style={{ color: '#fff', fontSize: 18, marginTop: 6, lineHeight: 1 }}>✓</span>
+                      )}
                     </button>
 
                     {/* Divider */}
@@ -1814,18 +1838,20 @@ export default function Home() {
 
                     {/* Option B */}
                     <button
-                      disabled={modal.phase === 'result'}
+                      disabled={modal.phase === 'result' || pendingChoice !== null}
                       onClick={() => submitVote(2)}
                       style={{
                         width: modal.phase === 'result' ? `${pctB}%` : '50%',
                         minWidth: '15%', height: '100%', border: 'none',
                         background: `linear-gradient(160deg, ${mid}, ${modal.colorB})`,
-                        cursor: modal.phase === 'choosing' ? 'pointer' : 'default',
+                        cursor: modal.phase === 'choosing' && !pendingChoice ? 'pointer' : 'default',
                         display: 'flex', flexDirection: 'column',
                         alignItems: 'center', justifyContent: 'center',
                         padding: '0 12px', textAlign: 'center',
-                        transition: 'width 1s cubic-bezier(0.4,0,0.2,1)',
+                        transition: 'width 1s cubic-bezier(0.4,0,0.2,1), filter 0.2s ease, opacity 0.2s ease',
                         overflow: 'hidden',
+                        filter: pendingChoice === 2 ? 'brightness(1.14) saturate(1.1)' : pendingChoice === 1 ? 'saturate(0.55)' : undefined,
+                        opacity: pendingChoice === 1 ? 0.5 : 1,
                       }}
                     >
                       {modal.phase === 'result' && (
@@ -1842,6 +1868,9 @@ export default function Home() {
                       </span>
                       {modal.phase === 'result' && modal.voted === 2 && (
                         <span style={{ color: 'rgba(255,255,255,0.8)', fontSize: 10, marginTop: 5 }}>✓ your vote</span>
+                      )}
+                      {pendingChoice === 2 && (
+                        <span style={{ color: '#fff', fontSize: 18, marginTop: 6, lineHeight: 1 }}>✓</span>
                       )}
                     </button>
                   </div>
@@ -1974,9 +2003,27 @@ export default function Home() {
                     </>
                   )}
                   {modal.phase === 'choosing' && (
-                    <p style={{ color: 'rgba(255,255,255,0.4)', fontSize: 12, margin: 0 }}>
-                      tap a side to vote
-                    </p>
+                    pendingChoice ? (
+                      <p role="status" style={{
+                        color: 'rgba(255,255,255,0.85)', fontSize: 13, fontWeight: 600, margin: 0,
+                        display: 'flex', alignItems: 'center', gap: 8,
+                      }}>
+                        <span aria-hidden style={{
+                          width: 14, height: 14, borderRadius: '50%', display: 'inline-block',
+                          border: '2px solid rgba(255,255,255,0.3)', borderTopColor: '#fff',
+                          animation: 'spin 0.8s linear infinite',
+                        }} />
+                        {t(ch, 'vote.counting')}
+                      </p>
+                    ) : voteError ? (
+                      <p role="alert" style={{ color: '#fecaca', fontSize: 13, fontWeight: 600, margin: 0, textAlign: 'center', maxWidth: 300 }}>
+                        {voteError}
+                      </p>
+                    ) : (
+                      <p style={{ color: 'rgba(255,255,255,0.4)', fontSize: 12, margin: 0 }}>
+                        tap a side to vote
+                      </p>
+                    )
                   )}
                 </>
               )}
